@@ -45,3 +45,24 @@ target/x86_64-pc-windows-gnu/release/rustpad.exe
 - **コンソールウィンドウ非表示**: リリースビルドでは `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` が有効になるため、ダブルクリック起動時に背景のコマンドプロンプトは開きません。
 - **日本語フォントの自動読み込み**: Windows 上では `C:\Windows\Fonts\` から `BIZ-UDGothicR.ttc` → `YuGothM.ttc` → `meiryo.ttc` → `msgothic.ttc` の順で日本語フォントを自動検出して読み込みます。
 - **単一バイナリ配布**: 生成された `rustpad.exe` を Windows 環境へコピーするだけでそのまま起動できます。
+
+---
+
+## GitHub Actions で MSVC リリースビルドを自動生成する
+
+`.github/workflows/release-windows.yml` により、`windows-latest`（`x86_64-pc-windows-msvc`）環境でのリリースビルドを自動実行できます。
+
+### タグプッシュで GitHub Release を作成する
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+`v*` 形式のタグをプッシュすると、自動ビルド後に GitHub Release が作成され、`rustpad.exe` が添付されます。
+
+### 手動実行で Artifact を取得する
+
+1. GitHub リポジトリの **Actions** タブを開き、**「Release Windows (MSVC)」** を選択します。
+2. **「Run workflow」** をクリックして実行します。
+3. 完了後、Artifacts 一覧の `rustpad-windows-x86_64-msvc` から `rustpad.exe` をダウンロードできます。
