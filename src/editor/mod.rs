@@ -6,3 +6,4 @@ pub mod mermaid;
 pub mod rect_selection;
 pub mod search;
 pub mod table;
+pub mod whitespace;

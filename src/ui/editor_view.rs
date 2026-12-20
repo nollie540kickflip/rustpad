@@ -11,6 +11,7 @@ use crate::editor::rect_selection::{
     insert_text, paste_text, GridPos, RectSelection,
 };
 use crate::editor::search::SearchState;
+use crate::editor::whitespace::{scan_line_specials, SpecialCharKind};
 
 /// メインのエディタ領域（行番号ガター + シンタックスハイライト付き TextEdit）を描画する。
 /// テキストが変更された場合は true を返す。
@@ -20,6 +21,7 @@ pub fn show_editor_view(
     search: &mut SearchState,
     font_size: f32,
     dark_mode: bool,
+    show_whitespace: bool,
 ) -> bool {
     let editor_id = egui::Id::new(("rustpad_editor", doc.id));
     let mut text_changed = handle_rect_keyboard_events(ui.ctx(), doc, editor_id);
@@ -110,6 +112,18 @@ pub fn show_editor_view(
                 let char_width = ui
                     .fonts(|f| f.glyph_width(&egui::FontId::monospace(font_size), ' '))
                     .max(font_size * 0.5);
+
+                if show_whitespace {
+                    paint_whitespace_overlay(
+                        ui,
+                        &doc.content,
+                        &output.galley,
+                        output.galley_pos,
+                        font_size,
+                        char_width,
+                        dark_mode,
+                    );
+                }
 
                 // Alt + ドラッグによる矩形選択の開始・更新・通常クリックによる解除
                 handle_rect_pointer_events(
@@ -471,5 +485,177 @@ fn paint_rect_selection(
         let caret_rect =
             egui::Rect::from_min_max(egui::pos2(cx, y_min), egui::pos2(cx + 2.0, y_max));
         painter.rect_filled(caret_rect, 0.0, caret_color);
+    }
+}
+
+fn paint_whitespace_overlay(
+    ui: &egui::Ui,
+    content: &str,
+    galley: &egui::Galley,
+    galley_pos: egui::Pos2,
+    font_size: f32,
+    char_width: f32,
+    dark_mode: bool,
+) {
+    let clip = ui.clip_rect();
+    let painter = ui.painter();
+
+    let half_space_color = if dark_mode {
+        egui::Color32::from_rgba_unmultiplied(150, 165, 190, 115)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(120, 135, 160, 135)
+    };
+    let full_space_color = if dark_mode {
+        egui::Color32::from_rgba_unmultiplied(245, 175, 70, 200)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(215, 120, 15, 210)
+    };
+    let tab_color = if dark_mode {
+        egui::Color32::from_rgba_unmultiplied(110, 185, 220, 150)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(50, 135, 185, 165)
+    };
+    let lf_color = if dark_mode {
+        egui::Color32::from_rgba_unmultiplied(130, 150, 180, 130)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(110, 130, 160, 150)
+    };
+    let crlf_color = if dark_mode {
+        egui::Color32::from_rgba_unmultiplied(175, 145, 230, 170)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(125, 80, 195, 180)
+    };
+    let invisible_color = if dark_mode {
+        egui::Color32::from_rgba_unmultiplied(245, 95, 160, 215)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(210, 35, 110, 215)
+    };
+
+    let eol_font = egui::FontId::monospace((font_size * 0.78).max(10.0));
+    let dot_radius = (font_size * 0.1).clamp(1.2, 2.2);
+    let arrow_head = (font_size * 0.22).clamp(2.5, 4.5);
+
+    for (line_idx, raw_line) in content.split_inclusive('\n').enumerate() {
+        let Some(row) = galley.rows.get(line_idx) else {
+            break;
+        };
+        let y_min = galley_pos.y + row.rect.min.y;
+        let y_max = galley_pos.y + row.rect.max.y;
+        if y_max < clip.min.y {
+            continue;
+        }
+        if y_min > clip.max.y {
+            break;
+        }
+
+        let y_mid = (y_min + y_max) * 0.5;
+        let (spans, ending) = scan_line_specials(raw_line);
+
+        for span in spans {
+            let c0 = galley.from_rcursor(RCursor {
+                row: line_idx,
+                column: span.col,
+            });
+            let c1 = galley.from_rcursor(RCursor {
+                row: line_idx,
+                column: span.col + 1,
+            });
+            let x0 = galley_pos.x + galley.pos_from_cursor(&c0).min.x;
+            let x1 = galley_pos.x + galley.pos_from_cursor(&c1).min.x;
+
+            if x1 < clip.min.x - char_width * 2.0 || x0 > clip.max.x + char_width * 2.0 {
+                continue;
+            }
+
+            match span.kind {
+                SpecialCharKind::HalfSpace => {
+                    let cx = (x0 + x1) * 0.5;
+                    painter.circle_filled(egui::pos2(cx, y_mid), dot_radius, half_space_color);
+                }
+                SpecialCharKind::FullSpace => {
+                    let cell_w = (x1 - x0).max(char_width * 1.5);
+                    let pad_x = (cell_w * 0.14).clamp(1.5, 3.0);
+                    let pad_y = ((y_max - y_min) * 0.18).clamp(2.0, 4.0);
+                    let sq = egui::Rect::from_min_max(
+                        egui::pos2(x0 + pad_x, y_min + pad_y),
+                        egui::pos2(x0 + cell_w - pad_x, y_max - pad_y),
+                    );
+                    painter.rect_stroke(
+                        sq,
+                        egui::CornerRadius::same(1),
+                        egui::Stroke::new(1.2_f32, full_space_color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                SpecialCharKind::Tab => {
+                    let w = (x1 - x0).max(char_width);
+                    let left = x0 + 2.0;
+                    let right = (x0 + w - 3.0).max(left + 4.0);
+                    let stroke = egui::Stroke::new(1.2_f32, tab_color);
+                    painter.line_segment([egui::pos2(left, y_mid), egui::pos2(right, y_mid)], stroke);
+                    painter.line_segment(
+                        [
+                            egui::pos2(right - arrow_head, y_mid - arrow_head * 0.75),
+                            egui::pos2(right, y_mid),
+                        ],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            egui::pos2(right - arrow_head, y_mid + arrow_head * 0.75),
+                            egui::pos2(right, y_mid),
+                        ],
+                        stroke,
+                    );
+                }
+                SpecialCharKind::Invisible => {
+                    let cx = (x0 + x1) * 0.5;
+                    painter.circle_filled(
+                        egui::pos2(cx, y_mid),
+                        (dot_radius * 1.4).max(2.2),
+                        invisible_color,
+                    );
+                }
+                SpecialCharKind::LineFeed
+                | SpecialCharKind::CrLf
+                | SpecialCharKind::CarriageReturn => {}
+            }
+        }
+
+        if let Some(eol) = ending {
+            let eol_x = galley_pos.x + row.rect.max.x + 2.0;
+            if eol_x >= clip.min.x - 40.0 && eol_x <= clip.max.x + 40.0 {
+                match eol {
+                    SpecialCharKind::LineFeed => {
+                        painter.text(
+                            egui::pos2(eol_x, y_mid),
+                            egui::Align2::LEFT_CENTER,
+                            "↵",
+                            eol_font.clone(),
+                            lf_color,
+                        );
+                    }
+                    SpecialCharKind::CrLf => {
+                        painter.text(
+                            egui::pos2(eol_x, y_mid),
+                            egui::Align2::LEFT_CENTER,
+                            "↵CRLF",
+                            eol_font.clone(),
+                            crlf_color,
+                        );
+                    }
+                    SpecialCharKind::CarriageReturn => {
+                        painter.text(
+                            egui::pos2(eol_x, y_mid),
+                            egui::Align2::LEFT_CENTER,
+                            "CR",
+                            eol_font.clone(),
+                            crlf_color,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

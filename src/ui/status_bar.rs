@@ -9,6 +9,7 @@ pub enum StatusBarAction {
     ToggleTheme,
     ToggleViewMode,
     ToggleMarkdownPreview,
+    ToggleWhitespace,
 }
 
 pub fn show_status_bar(
@@ -17,6 +18,7 @@ pub fn show_status_bar(
     font_size: f32,
     status_message: Option<&str>,
     dark_mode: bool,
+    show_whitespace: bool,
 ) -> Option<StatusBarAction> {
     let mut action = None;
     let total_lines = doc.line_count();
@@ -62,6 +64,22 @@ pub fn show_status_bar(
                     .clicked()
                 {
                     action = Some(StatusBarAction::ToggleViewMode);
+                }
+
+                if doc.view_mode == ViewMode::Text {
+                    ui.separator();
+                    let ws_label = if show_whitespace {
+                        egui::RichText::new("¶ 特殊文字 ON").small().strong()
+                    } else {
+                        egui::RichText::new("¶ 特殊文字").small()
+                    };
+                    if ui
+                        .add(egui::Button::new(ws_label).frame(false))
+                        .on_hover_text("特殊文字（空白・タブ・改行）の表示切替 (Ctrl+Shift+W)")
+                        .clicked()
+                    {
+                        action = Some(StatusBarAction::ToggleWhitespace);
+                    }
                 }
 
                 if doc.view_mode == ViewMode::Text

@@ -26,6 +26,7 @@ pub struct EditorApp {
     search: SearchState,
     font_size: f32,
     dark_mode: bool,
+    show_whitespace: bool,
     pending_close_tab: Option<usize>,
     pending_quit: bool,
     allow_close: bool,
@@ -50,6 +51,7 @@ impl EditorApp {
             search: SearchState::default(),
             font_size: DEFAULT_FONT_SIZE,
             dark_mode: true,
+            show_whitespace: true,
             pending_close_tab: None,
             pending_quit: false,
             allow_close: false,
@@ -215,6 +217,9 @@ impl EditorApp {
                 let doc = self.tabs.active_doc_mut();
                 doc.toggle_markdown_preview();
             }
+            MenuAction::ToggleWhitespace => {
+                self.show_whitespace = !self.show_whitespace;
+            }
         }
     }
 
@@ -322,6 +327,7 @@ impl eframe::App for EditorApp {
             active_view_mode,
             active_has_header,
             active_md_preview,
+            self.show_whitespace,
         ) {
             self.handle_menu_action(ctx, action);
         }
@@ -396,6 +402,7 @@ impl eframe::App for EditorApp {
             self.font_size,
             status_text.as_deref(),
             self.dark_mode,
+            self.show_whitespace,
         ) {
             match status_action {
                 StatusBarAction::ToggleTheme => {
@@ -406,6 +413,9 @@ impl eframe::App for EditorApp {
                 }
                 StatusBarAction::ToggleMarkdownPreview => {
                     self.tabs.active_doc_mut().toggle_markdown_preview();
+                }
+                StatusBarAction::ToggleWhitespace => {
+                    self.show_whitespace = !self.show_whitespace;
                 }
             }
         }
@@ -430,6 +440,7 @@ impl eframe::App for EditorApp {
                             &mut self.search,
                             self.font_size,
                             self.dark_mode,
+                            self.show_whitespace,
                         );
                         if text_changed {
                             doc.invalidate_content_caches();

@@ -19,6 +19,7 @@ pub enum MenuAction {
     ToggleViewMode,
     ToggleTableHeader,
     ToggleMarkdownPreview,
+    ToggleWhitespace,
 }
 
 pub fn handle_shortcuts(ctx: &egui::Context) -> Option<MenuAction> {
@@ -46,6 +47,12 @@ pub fn handle_shortcuts(ctx: &egui::Context) -> Option<MenuAction> {
             egui::Key::N,
         )) {
             return Some(MenuAction::NewTab);
+        }
+        if i.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::W,
+        )) {
+            return Some(MenuAction::ToggleWhitespace);
         }
         if i.consume_shortcut(&egui::KeyboardShortcut::new(
             egui::Modifiers::COMMAND,
@@ -108,6 +115,7 @@ pub fn show_menu_bar(
     view_mode: ViewMode,
     table_has_header: bool,
     markdown_preview: bool,
+    show_whitespace: bool,
 ) -> Option<MenuAction> {
     let mut action = None;
 
@@ -201,6 +209,15 @@ pub fn show_menu_bar(
                 };
                 if ui.button(md_label).clicked() {
                     action = Some(MenuAction::ToggleMarkdownPreview);
+                    ui.close_menu();
+                }
+                let ws_label = if show_whitespace {
+                    "✓ 特殊文字を表示 (Ctrl+Shift+W)"
+                } else {
+                    "   特殊文字を表示 (Ctrl+Shift+W)"
+                };
+                if ui.button(ws_label).clicked() {
+                    action = Some(MenuAction::ToggleWhitespace);
                     ui.close_menu();
                 }
             });
