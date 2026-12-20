@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::editor::large_file::{is_large_content, LineIndex, LogFilterState};
 use crate::editor::markdown::{parse_markdown, MarkdownBlock};
 use crate::editor::rect_selection::RectSelection;
 use crate::editor::table::{Delimiter, TableData};
@@ -10,6 +11,7 @@ use crate::editor::table::{Delimiter, TableData};
 pub enum ViewMode {
     Text,
     Table,
+    LargeFile,
 }
 
 #[derive(Debug, Clone)]
@@ -18,6 +20,8 @@ pub struct Document {
     pub path: Option<PathBuf>,
     pub content: String,
     pub saved_content: String,
+    saved_content_synced: bool,
+    cached_line_count: usize,
     pub language: String,
     pub cursor_char_index: usize,
     pub view_mode: ViewMode,
@@ -31,6 +35,10 @@ pub struct Document {
     pub rect_dragging: bool,
     pub markdown_preview: bool,
     pub markdown_cache: Option<Vec<MarkdownBlock>>,
+    pub line_index_cache: Option<LineIndex>,
+    pub log_filter: LogFilterState,
+    pub selected_log_line: Option<usize>,
+    pub pending_scroll_to_line: Option<usize>,
 }
 
 impl Document {
@@ -40,6 +48,8 @@ impl Document {
             path: None,
             content: String::new(),
             saved_content: String::new(),
+            saved_content_synced: true,
+            cached_line_count: 1,
             language: "txt".to_owned(),
             cursor_char_index: 0,
             view_mode: ViewMode::Text,
@@ -53,6 +63,10 @@ impl Document {
             rect_dragging: false,
             markdown_preview: false,
             markdown_cache: None,
+            line_index_cache: None,
+            log_filter: LogFilterState::default(),
+            selected_log_line: None,
+            pending_scroll_to_line: None,
         }
     }
 
@@ -63,15 +77,52 @@ impl Document {
 
     pub fn from_parts(id: u64, path: Option<PathBuf>, content: String) -> Self {
         let language = detect_language(path.as_deref());
-        let (view_mode, table_delimiter) = match Delimiter::from_language(&language) {
-            Some(delim) => (ViewMode::Table, delim),
-            None => (ViewMode::Text, Delimiter::Comma),
+        let is_large = is_large_content(&content);
+
+        let (
+            view_mode,
+            table_delimiter,
+            markdown_preview,
+            saved_content,
+            saved_content_synced,
+            line_index_cache,
+            cached_line_count,
+        ) = if is_large {
+            let delim = Delimiter::from_language(&language).unwrap_or(Delimiter::Comma);
+            let index = LineIndex::build(&content);
+            let lines = index.line_count();
+            (
+                ViewMode::LargeFile,
+                delim,
+                false,
+                String::new(),
+                false,
+                Some(index),
+                lines,
+            )
+        } else {
+            let (mode, delim) = match Delimiter::from_language(&language) {
+                Some(d) => (ViewMode::Table, d),
+                None => (ViewMode::Text, Delimiter::Comma),
+            };
+            let lines = count_lines(&content);
+            (
+                mode,
+                delim,
+                language == "md",
+                content.clone(),
+                true,
+                None,
+                lines,
+            )
         };
-        let markdown_preview = language == "md";
+
         Self {
             id,
             path,
-            saved_content: content.clone(),
+            saved_content,
+            saved_content_synced,
+            cached_line_count,
             content,
             language,
             cursor_char_index: 0,
@@ -86,6 +137,10 @@ impl Document {
             rect_dragging: false,
             markdown_preview,
             markdown_cache: None,
+            line_index_cache,
+            log_filter: LogFilterState::default(),
+            selected_log_line: None,
+            pending_scroll_to_line: None,
         }
     }
 
@@ -99,6 +154,9 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
+        if !self.saved_content_synced {
+            return false;
+        }
         self.content != self.saved_content
     }
 
@@ -116,14 +174,18 @@ impl Document {
             }
         }
         self.path = Some(path);
-        self.saved_content = self.content.clone();
+        if self.saved_content_synced {
+            self.saved_content = self.content.clone();
+        }
         Ok(())
     }
 
     pub fn save(&mut self) -> io::Result<Option<PathBuf>> {
         if let Some(path) = self.path.clone() {
             fs::write(&path, &self.content)?;
-            self.saved_content = self.content.clone();
+            if self.saved_content_synced {
+                self.saved_content = self.content.clone();
+            }
             Ok(Some(path))
         } else {
             Ok(None)
@@ -135,7 +197,7 @@ impl Document {
     }
 
     pub fn line_count(&self) -> usize {
-        count_lines(&self.content)
+        self.cached_line_count
     }
 
     pub fn char_count(&self) -> usize {
@@ -160,14 +222,12 @@ impl Document {
             .get_or_insert_with(|| TableData::parse(content, delimiter))
     }
 
-    pub fn invalidate_table_cache(&mut self) {
-        self.table_cache = None;
-    }
-
     pub fn sync_content_from_table(&mut self) {
         if let Some(table) = &self.table_cache {
             self.content = table.serialize();
             self.markdown_cache = None;
+            self.line_index_cache = None;
+            self.cached_line_count = count_lines(&self.content);
         }
     }
 
@@ -178,8 +238,20 @@ impl Document {
             .as_slice()
     }
 
-    pub fn invalidate_markdown_cache(&mut self) {
+    pub fn invalidate_content_caches(&mut self) {
+        self.table_cache = None;
         self.markdown_cache = None;
+        self.line_index_cache = None;
+        self.cached_line_count = count_lines(&self.content);
+    }
+
+    pub fn ensure_line_index(&mut self) -> &LineIndex {
+        let content = &self.content;
+        let index = self
+            .line_index_cache
+            .get_or_insert_with(|| LineIndex::build(content));
+        self.cached_line_count = index.line_count();
+        index
     }
 
     pub fn toggle_markdown_preview(&mut self) {
@@ -190,11 +262,24 @@ impl Document {
         self.view_mode = mode;
         match mode {
             ViewMode::Table => {
+                if !self.saved_content_synced {
+                    self.saved_content = self.content.clone();
+                    self.saved_content_synced = true;
+                }
                 self.clear_rect_selection();
                 self.ensure_table_cache();
             }
             ViewMode::Text => {
+                if !self.saved_content_synced {
+                    self.saved_content = self.content.clone();
+                    self.saved_content_synced = true;
+                }
                 self.clear_column_selection();
+            }
+            ViewMode::LargeFile => {
+                self.clear_rect_selection();
+                self.clear_column_selection();
+                self.ensure_line_index();
             }
         }
     }
@@ -245,7 +330,7 @@ impl Document {
     pub fn toggle_view_mode(&mut self) {
         let next = match self.view_mode {
             ViewMode::Text => ViewMode::Table,
-            ViewMode::Table => ViewMode::Text,
+            ViewMode::Table | ViewMode::LargeFile => ViewMode::Text,
         };
         self.set_view_mode(next);
     }
@@ -381,6 +466,7 @@ pub fn detect_language(path: Option<&Path>) -> String {
         Some("xml") => "xml",
         Some("csv") => "csv",
         Some("tsv") => "tsv",
+        Some("log") => "log",
         _ => "txt",
     }
     .to_owned()
@@ -409,6 +495,7 @@ pub fn language_display_name(ext: &str) -> &'static str {
         "xml" => "XML",
         "csv" => "CSV",
         "tsv" => "TSV",
+        "log" => "Log",
         _ => "Plain Text",
     }
 }
@@ -530,6 +617,17 @@ mod tests {
             "fn main() {}".to_owned(),
         );
         assert!(!rs_doc.markdown_preview);
+    }
+
+    #[test]
+    fn from_parts_should_open_large_log_in_fast_mode_without_duplicating_saved_content() {
+        let big = "2026-12-20 INFO ok\n".repeat(25_000);
+        let doc = Document::from_parts(1, Some(PathBuf::from("app.log")), big);
+        assert_eq!(doc.view_mode, ViewMode::LargeFile);
+        assert_eq!(doc.language, "log");
+        assert!(doc.saved_content.is_empty());
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.line_count(), 25_001);
     }
 
     #[test]

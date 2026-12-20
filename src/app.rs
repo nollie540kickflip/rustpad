@@ -6,6 +6,7 @@ use rfd::FileDialog;
 use crate::editor::document::{TabManager, ViewMode};
 use crate::editor::search::SearchState;
 use crate::ui::editor_view::show_editor_view;
+use crate::ui::large_file_view::show_large_file_view;
 use crate::ui::markdown_preview::show_markdown_preview;
 use crate::ui::menu_bar::{handle_shortcuts, show_menu_bar, MenuAction};
 use crate::ui::search_bar::{show_search_bar, SearchBarAction};
@@ -83,8 +84,8 @@ impl EditorApp {
             .add_filter(
                 "コード・テキスト",
                 &[
-                    "rs", "toml", "txt", "md", "json", "yaml", "yml", "py", "js", "ts", "html",
-                    "css", "c", "cpp", "go", "csv", "tsv",
+                    "rs", "toml", "txt", "md", "log", "json", "yaml", "yml", "py", "js", "ts",
+                    "html", "css", "c", "cpp", "go", "csv", "tsv",
                 ],
             )
             .add_filter("CSV / TSV", &["csv", "tsv"])
@@ -359,9 +360,10 @@ impl eframe::App for EditorApp {
                 }
                 SearchBarAction::ReplaceOne => {
                     let doc = self.tabs.active_doc_mut();
-                    if self.search.replace_current(&mut doc.content) {
-                        doc.invalidate_table_cache();
-                        doc.invalidate_markdown_cache();
+                    if doc.view_mode == ViewMode::LargeFile {
+                        self.set_status("大規模ファイル高速モードは読み取り専用です");
+                    } else if self.search.replace_current(&mut doc.content) {
+                        doc.invalidate_content_caches();
                         doc.clear_rect_selection();
                         doc.clear_column_selection();
                         self.set_status("1 件置換しました");
@@ -369,14 +371,17 @@ impl eframe::App for EditorApp {
                 }
                 SearchBarAction::ReplaceAll => {
                     let doc = self.tabs.active_doc_mut();
-                    let count = self.search.replace_all(&mut doc.content);
-                    if count > 0 {
-                        doc.invalidate_table_cache();
-                        doc.invalidate_markdown_cache();
-                        doc.clear_rect_selection();
-                        doc.clear_column_selection();
+                    if doc.view_mode == ViewMode::LargeFile {
+                        self.set_status("大規模ファイル高速モードは読み取り専用です");
+                    } else {
+                        let count = self.search.replace_all(&mut doc.content);
+                        if count > 0 {
+                            doc.invalidate_content_caches();
+                            doc.clear_rect_selection();
+                            doc.clear_column_selection();
+                        }
+                        self.set_status(format!("{} 件すべて置換しました", count));
                     }
-                    self.set_status(format!("{} 件すべて置換しました", count));
                 }
                 SearchBarAction::Close => {
                     self.search.close();
@@ -412,7 +417,7 @@ impl eframe::App for EditorApp {
             }
         }
 
-        let mut table_status_msg: Option<String> = None;
+        let mut view_status_msg: Option<String> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0))
             .show(ctx, |ui| {
@@ -427,8 +432,7 @@ impl eframe::App for EditorApp {
                             self.dark_mode,
                         );
                         if text_changed {
-                            doc.invalidate_table_cache();
-                            doc.invalidate_markdown_cache();
+                            doc.invalidate_content_caches();
                         }
                         text_changed
                     }
@@ -441,8 +445,18 @@ impl eframe::App for EditorApp {
                             self.font_size,
                             self.dark_mode,
                         );
-                        table_status_msg = outcome.status_message;
+                        view_status_msg = outcome.status_message;
                         outcome.changed
+                    }
+                    ViewMode::LargeFile => {
+                        view_status_msg = show_large_file_view(
+                            ui,
+                            doc,
+                            &mut self.search,
+                            self.font_size,
+                            self.dark_mode,
+                        );
+                        false
                     }
                 };
                 if changed && self.search.is_open {
@@ -450,7 +464,7 @@ impl eframe::App for EditorApp {
                     self.search.refresh_matches(&content);
                 }
             });
-        if let Some(msg) = table_status_msg {
+        if let Some(msg) = view_status_msg {
             self.set_status(msg);
         }
 

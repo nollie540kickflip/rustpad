@@ -20,7 +20,6 @@ pub fn show_status_bar(
 ) -> Option<StatusBarAction> {
     let mut action = None;
     let total_lines = doc.line_count();
-    let total_chars = doc.char_count();
 
     egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
@@ -53,6 +52,9 @@ pub fn show_status_bar(
                 let (mode_label, mode_hint) = match doc.view_mode {
                     ViewMode::Table => ("📊 列表示", "テキスト表示へ切替 (Ctrl+Shift+E)"),
                     ViewMode::Text => ("📝 テキスト", "列表示（テーブル）へ切替 (Ctrl+Shift+E)"),
+                    ViewMode::LargeFile => {
+                        ("⚡ 高速閲覧", "通常テキスト編集モードへ切替 (Ctrl+Shift+E)")
+                    }
                 };
                 if ui
                     .add(egui::Button::new(egui::RichText::new(mode_label).small()).frame(false))
@@ -99,6 +101,7 @@ pub fn show_status_bar(
                                 egui::RichText::new(format!("{} 行 × {} 列", rows, cols)).small(),
                             );
                         } else {
+                            let total_chars = doc.char_count();
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{} 行 / {} 文字",
@@ -127,6 +130,7 @@ pub fn show_status_bar(
                     }
                     ViewMode::Text => {
                         let (line, col) = doc.cursor_line_col();
+                        let total_chars = doc.char_count();
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} 行 / {} 文字",
@@ -146,6 +150,22 @@ pub fn show_status_bar(
                                 ))
                                 .small()
                                 .strong(),
+                            );
+                        }
+                    }
+                    ViewMode::LargeFile => {
+                        let size_mb = doc.content.len() as f64 / (1024.0 * 1024.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} 行 / {:.2} MB",
+                                total_lines, size_mb
+                            ))
+                            .small(),
+                        );
+                        if let Some(line_idx) = doc.selected_log_line {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!("選択行 {}", line_idx + 1)).small(),
                             );
                         }
                     }

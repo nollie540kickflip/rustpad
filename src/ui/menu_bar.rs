@@ -179,7 +179,7 @@ pub fn show_menu_bar(
                 ui.separator();
                 let view_label = match view_mode {
                     ViewMode::Text => "列表示（テーブル）へ切替 (Ctrl+Shift+E)",
-                    ViewMode::Table => "テキスト表示へ切替 (Ctrl+Shift+E)",
+                    ViewMode::Table | ViewMode::LargeFile => "テキスト表示へ切替 (Ctrl+Shift+E)",
                 };
                 if ui.button(view_label).clicked() {
                     action = Some(MenuAction::ToggleViewMode);
