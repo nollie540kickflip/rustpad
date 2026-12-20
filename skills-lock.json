@@ -1,5 +1,12 @@
 {
   "skills": {
+    "documentation-writer": {
+      "commit": "ccf3a00b8ff9e1f885aa0b6d6599d04ec11d226b",
+      "computedHash": "b2de0a266264b7a994d9bf1b771d3b35ab3780d16ccd658ffceb2936d3df1db6",
+      "skillPath": "skills/documentation-writer/SKILL.md",
+      "source": "github/awesome-copilot",
+      "sourceType": "github"
+    },
     "rust-best-practices": {
       "commit": "7bb6475737811c4e20d6cee177d582b091ad44e0",
       "computedHash": "7e12e68aa50152eb7ba9ea1f88ca5380c846ea0175f8ab6788bb79b7faf12ca0",
