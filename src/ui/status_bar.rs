@@ -1,15 +1,21 @@
 use eframe::egui;
 
-use crate::editor::document::Document;
+use crate::editor::document::{Document, ViewMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBarAction {
+    ToggleTheme,
+    ToggleViewMode,
+}
 
 pub fn show_status_bar(
     ctx: &egui::Context,
     doc: &Document,
     font_size: f32,
     status_message: Option<&str>,
-    dark_mode: &mut bool,
-) {
-    let (line, col) = doc.cursor_line_col();
+    dark_mode: bool,
+) -> Option<StatusBarAction> {
+    let mut action = None;
     let total_lines = doc.line_count();
     let total_chars = doc.char_count();
 
@@ -28,33 +34,81 @@ pub fn show_status_bar(
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let theme_icon = if *dark_mode { "🌙 Dark" } else { "☀ Light" };
+                let theme_icon = if dark_mode { "🌙 Dark" } else { "☀ Light" };
                 if ui
                     .add(egui::Button::new(egui::RichText::new(theme_icon).small()).frame(false))
                     .on_hover_text("テーマ切替")
                     .clicked()
                 {
-                    *dark_mode = !*dark_mode;
+                    action = Some(StatusBarAction::ToggleTheme);
                 }
 
                 ui.separator();
                 ui.label(egui::RichText::new(format!("{:.0}px", font_size)).small());
 
                 ui.separator();
+                let (mode_label, mode_hint) = match doc.view_mode {
+                    ViewMode::Table => ("📊 列表示", "テキスト表示へ切替 (Ctrl+Shift+E)"),
+                    ViewMode::Text => ("📝 テキスト", "列表示（テーブル）へ切替 (Ctrl+Shift+E)"),
+                };
+                if ui
+                    .add(egui::Button::new(egui::RichText::new(mode_label).small()).frame(false))
+                    .on_hover_text(mode_hint)
+                    .clicked()
+                {
+                    action = Some(StatusBarAction::ToggleViewMode);
+                }
+
+                ui.separator();
                 ui.label(egui::RichText::new("UTF-8").small());
 
                 ui.separator();
-                ui.label(egui::RichText::new(doc.language_label()).small());
+                let lang_text = if doc.view_mode == ViewMode::Table {
+                    doc.table_delimiter.label()
+                } else {
+                    doc.language_label()
+                };
+                ui.label(egui::RichText::new(lang_text).small());
 
                 ui.separator();
-                ui.label(
-                    egui::RichText::new(format!("{} 行 / {} 文字", total_lines, total_chars))
-                        .small(),
-                );
-
-                ui.separator();
-                ui.label(egui::RichText::new(format!("行 {}, 列 {}", line, col)).small());
+                match doc.view_mode {
+                    ViewMode::Table => {
+                        if let Some((rows, cols)) = doc.table_dimensions() {
+                            ui.label(
+                                egui::RichText::new(format!("{} 行 × {} 列", rows, cols)).small(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} 行 / {} 文字",
+                                    total_lines, total_chars
+                                ))
+                                .small(),
+                            );
+                        }
+                        if let Some((r, c)) = doc.active_cell {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!("セル ({}, {})", r + 1, c + 1)).small(),
+                            );
+                        }
+                    }
+                    ViewMode::Text => {
+                        let (line, col) = doc.cursor_line_col();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} 行 / {} 文字",
+                                total_lines, total_chars
+                            ))
+                            .small(),
+                        );
+                        ui.separator();
+                        ui.label(egui::RichText::new(format!("行 {}, 列 {}", line, col)).small());
+                    }
+                }
             });
         });
     });
+
+    action
 }

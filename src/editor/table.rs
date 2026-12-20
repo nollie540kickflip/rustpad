@@ -1,0 +1,434 @@
+/// Supported field delimiters for tabular documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Delimiter {
+    Comma,
+    Tab,
+}
+
+impl Delimiter {
+    pub fn as_char(self) -> char {
+        match self {
+            Self::Comma => ',',
+            Self::Tab => '\t',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comma => "CSV (,)",
+            Self::Tab => "TSV (Tab)",
+        }
+    }
+
+    pub fn from_language(lang: &str) -> Option<Self> {
+        match lang {
+            "csv" => Some(Self::Comma),
+            "tsv" => Some(Self::Tab),
+            _ => None,
+        }
+    }
+}
+
+/// Line ending style preserved across parse/serialize round-trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+}
+
+impl LineEnding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::CrLf => "\r\n",
+        }
+    }
+}
+
+/// Parsed representation of a CSV or TSV document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableData {
+    pub delimiter: Delimiter,
+    pub rows: Vec<Vec<String>>,
+    pub column_count: usize,
+    pub line_ending: LineEnding,
+    pub has_trailing_newline: bool,
+    pub has_bom: bool,
+}
+
+impl TableData {
+    /// Parses RFC 4180-compatible CSV/TSV text while preserving line endings,
+    /// trailing newline, and UTF-8 BOM metadata for clean round-trip serialization.
+    pub fn parse(input: &str, delimiter: Delimiter) -> Self {
+        let (has_bom, body) = match input.strip_prefix('\u{FEFF}') {
+            Some(rest) => (true, rest),
+            None => (false, input),
+        };
+
+        let line_ending = if body.contains("\r\n") {
+            LineEnding::CrLf
+        } else {
+            LineEnding::Lf
+        };
+
+        if body.is_empty() {
+            return Self {
+                delimiter,
+                rows: Vec::new(),
+                column_count: 0,
+                line_ending,
+                has_trailing_newline: false,
+                has_bom,
+            };
+        }
+
+        let delim_char = delimiter.as_char();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut current_row: Vec<String> = Vec::new();
+        let mut current_field = String::new();
+        let mut in_quotes = false;
+        let mut field_started = false;
+        let mut has_trailing_newline = false;
+
+        let mut chars = body.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        current_field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    current_field.push(ch);
+                }
+                continue;
+            }
+
+            if ch == '"' && current_field.is_empty() {
+                in_quotes = true;
+                field_started = true;
+            } else if ch == delim_char {
+                current_row.push(std::mem::take(&mut current_field));
+                field_started = true;
+            } else if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                current_row.push(std::mem::take(&mut current_field));
+                rows.push(std::mem::take(&mut current_row));
+                field_started = false;
+                if chars.peek().is_none() {
+                    has_trailing_newline = true;
+                }
+            } else if ch == '\n' {
+                current_row.push(std::mem::take(&mut current_field));
+                rows.push(std::mem::take(&mut current_row));
+                field_started = false;
+                if chars.peek().is_none() {
+                    has_trailing_newline = true;
+                }
+            } else {
+                current_field.push(ch);
+                field_started = true;
+            }
+        }
+
+        if field_started || !current_field.is_empty() || !current_row.is_empty() {
+            current_row.push(current_field);
+            rows.push(current_row);
+        }
+
+        let column_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+
+        Self {
+            delimiter,
+            rows,
+            column_count,
+            line_ending,
+            has_trailing_newline,
+            has_bom,
+        }
+    }
+
+    /// Serializes the table back into CSV/TSV text using the stored delimiter,
+    /// line ending, trailing newline, and BOM settings.
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        if self.has_bom {
+            out.push('\u{FEFF}');
+        }
+
+        let delim_char = self.delimiter.as_char();
+        let newline = self.line_ending.as_str();
+
+        for (row_idx, row) in self.rows.iter().enumerate() {
+            if row_idx > 0 {
+                out.push_str(newline);
+            }
+            for (col_idx, cell) in row.iter().enumerate() {
+                if col_idx > 0 {
+                    out.push(delim_char);
+                }
+                write_escaped_field(&mut out, cell, delim_char);
+            }
+        }
+
+        if self.has_trailing_newline && !self.rows.is_empty() {
+            out.push_str(newline);
+        }
+
+        out
+    }
+
+    /// Returns the text of the cell at `(row, col)`, or an empty string if out of bounds.
+    pub fn cell(&self, row: usize, col: usize) -> &str {
+        self.rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Updates the cell at `(row, col)` and returns `true` if the value changed.
+    /// Automatically pads ragged rows up to `col`.
+    pub fn set_cell(&mut self, row: usize, col: usize, value: String) -> bool {
+        if row >= self.rows.len() {
+            return false;
+        }
+        let target_row = &mut self.rows[row];
+        if col < target_row.len() {
+            if target_row[col] == value {
+                return false;
+            }
+            target_row[col] = value;
+        } else {
+            if value.is_empty() {
+                return false;
+            }
+            target_row.resize(col + 1, String::new());
+            target_row[col] = value;
+            if col + 1 > self.column_count {
+                self.column_count = col + 1;
+            }
+        }
+        true
+    }
+
+    /// Appends a new empty row matching the current column count (at least 1 column).
+    pub fn add_row(&mut self) {
+        let cols = self.column_count.max(1);
+        self.rows.push(vec![String::new(); cols]);
+        self.column_count = cols;
+    }
+
+    /// Removes the row at `row` if in bounds and returns `true` when deleted.
+    pub fn delete_row(&mut self, row: usize) -> bool {
+        if row >= self.rows.len() {
+            return false;
+        }
+        self.rows.remove(row);
+        self.recompute_column_count();
+        true
+    }
+
+    /// Appends a new empty column to every row (creating a 1x1 table if currently empty).
+    pub fn add_column(&mut self) {
+        if self.rows.is_empty() {
+            self.rows.push(vec![String::new()]);
+            self.column_count = 1;
+            return;
+        }
+        let new_cols = self.column_count + 1;
+        for row in &mut self.rows {
+            row.resize(new_cols, String::new());
+        }
+        self.column_count = new_cols;
+    }
+
+    pub fn recompute_column_count(&mut self) {
+        self.column_count = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+    }
+
+    /// Returns whether the cell at `(row, col)` matches `query`.
+    pub fn cell_matches(&self, row: usize, col: usize, query: &str, case_sensitive: bool) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let text = self.cell(row, col);
+        if case_sensitive {
+            text.contains(query)
+        } else {
+            text.to_lowercase().contains(&query.to_lowercase())
+        }
+    }
+}
+
+/// Maps a byte offset in raw CSV/TSV content to the 0-based logical record (row) index,
+/// ignoring newlines inside double-quoted fields.
+pub fn logical_row_for_byte_offset(input: &str, byte_offset: usize, delimiter: Delimiter) -> usize {
+    let body = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let bom_len = input.len() - body.len();
+    let target = byte_offset.saturating_sub(bom_len).min(body.len());
+    let delim_char = delimiter.as_char();
+
+    let mut row = 0usize;
+    let mut in_quotes = false;
+    let mut field_is_empty = true;
+    let mut iter = body.char_indices().peekable();
+
+    while let Some((idx, ch)) = iter.next() {
+        if idx >= target {
+            break;
+        }
+        if in_quotes {
+            if ch == '"' {
+                if iter.peek().is_some_and(|&(_, next)| next == '"') {
+                    iter.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            continue;
+        }
+
+        if ch == '"' && field_is_empty {
+            in_quotes = true;
+            field_is_empty = false;
+        } else if ch == '\r' {
+            if iter.peek().is_some_and(|&(_, next)| next == '\n') {
+                iter.next();
+            }
+            row += 1;
+            field_is_empty = true;
+        } else if ch == '\n' {
+            row += 1;
+            field_is_empty = true;
+        } else {
+            field_is_empty = ch == delim_char;
+        }
+    }
+
+    row
+}
+
+fn write_escaped_field(out: &mut String, cell: &str, delim_char: char) {
+    let needs_quote = cell
+        .chars()
+        .any(|c| c == delim_char || c == '"' || c == '\n' || c == '\r');
+    if !needs_quote {
+        out.push_str(cell);
+        return;
+    }
+
+    out.push('"');
+    for ch in cell.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_serialize_should_round_trip_basic_csv() {
+        let input = "name,age,city\nAlice,30,Tokyo\nBob,25,Osaka\n";
+        let table = TableData::parse(input, Delimiter::Comma);
+
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.column_count, 3);
+        assert_eq!(table.cell(0, 0), "name");
+        assert_eq!(table.cell(2, 2), "Osaka");
+        assert_eq!(table.serialize(), input);
+    }
+
+    #[test]
+    fn parse_and_serialize_should_round_trip_tsv() {
+        let input = "id\tタイトル\tメモ\n1\tRustpad\t軽量エディタ";
+        let table = TableData::parse(input, Delimiter::Tab);
+
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.column_count, 3);
+        assert_eq!(table.cell(1, 1), "Rustpad");
+        assert_eq!(table.cell(1, 2), "軽量エディタ");
+        assert_eq!(table.serialize(), input);
+    }
+
+    #[test]
+    fn parse_and_serialize_should_handle_quotes_escapes_and_multiline_cells() {
+        let input = "col1,col2\n\"a,b\",\"say \"\"hi\"\"\"\n\"line1\nline2\",plain";
+        let table = TableData::parse(input, Delimiter::Comma);
+
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.cell(1, 0), "a,b");
+        assert_eq!(table.cell(1, 1), "say \"hi\"");
+        assert_eq!(table.cell(2, 0), "line1\nline2");
+        assert_eq!(table.cell(2, 1), "plain");
+        assert_eq!(table.serialize(), input);
+    }
+
+    #[test]
+    fn parse_and_serialize_should_preserve_crlf_and_bom() {
+        let input = "\u{FEFF}a,b\r\n1,2\r\n";
+        let table = TableData::parse(input, Delimiter::Comma);
+
+        assert!(table.has_bom);
+        assert_eq!(table.line_ending, LineEnding::CrLf);
+        assert!(table.has_trailing_newline);
+        assert_eq!(table.serialize(), input);
+    }
+
+    #[test]
+    fn set_cell_should_pad_ragged_rows_and_quote_when_needed() {
+        let mut table = TableData::parse("a,b,c\n1", Delimiter::Comma);
+        assert_eq!(table.column_count, 3);
+
+        assert!(table.set_cell(1, 2, "x,y".to_owned()));
+        assert_eq!(table.rows[1], vec!["1", "", "x,y"]);
+        assert_eq!(table.serialize(), "a,b,c\n1,,\"x,y\"");
+    }
+
+    #[test]
+    fn add_and_delete_rows_and_columns_should_maintain_consistency() {
+        let mut table = TableData::parse("a,b\n1,2", Delimiter::Comma);
+        table.add_row();
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.rows[2], vec!["", ""]);
+
+        table.add_column();
+        assert_eq!(table.column_count, 3);
+        assert_eq!(table.rows[0].len(), 3);
+        assert_eq!(table.rows[2].len(), 3);
+
+        assert!(table.delete_row(1));
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.cell(1, 0), "");
+    }
+
+    #[test]
+    fn cell_matches_should_respect_case_sensitivity() {
+        let table = TableData::parse("Name,Lang\nAlice,Rust\nBob,rust", Delimiter::Comma);
+
+        assert!(table.cell_matches(1, 1, "rust", false));
+        assert!(table.cell_matches(2, 1, "rust", false));
+        assert!(table.cell_matches(1, 1, "Rust", true));
+        assert!(!table.cell_matches(2, 1, "Rust", true));
+    }
+
+    #[test]
+    fn logical_row_for_byte_offset_should_ignore_quoted_newlines() {
+        let input = "a,b\n\"x\ny\",z\nlast,row";
+        let last_offset = input.find("last").unwrap_or(0);
+        assert_eq!(
+            logical_row_for_byte_offset(input, last_offset, Delimiter::Comma),
+            2
+        );
+    }
+}

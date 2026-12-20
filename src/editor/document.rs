@@ -2,6 +2,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::editor::table::{Delimiter, TableData};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Text,
+    Table,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub id: u64,
@@ -10,6 +18,11 @@ pub struct Document {
     pub saved_content: String,
     pub language: String,
     pub cursor_char_index: usize,
+    pub view_mode: ViewMode,
+    pub table_delimiter: Delimiter,
+    pub table_has_header: bool,
+    pub table_cache: Option<TableData>,
+    pub active_cell: Option<(usize, usize)>,
 }
 
 impl Document {
@@ -21,20 +34,38 @@ impl Document {
             saved_content: String::new(),
             language: "txt".to_owned(),
             cursor_char_index: 0,
+            view_mode: ViewMode::Text,
+            table_delimiter: Delimiter::Comma,
+            table_has_header: true,
+            table_cache: None,
+            active_cell: None,
         }
     }
 
     pub fn from_file(id: u64, path: PathBuf) -> io::Result<Self> {
         let content = fs::read_to_string(&path)?;
-        let language = detect_language(Some(&path));
-        Ok(Self {
+        Ok(Self::from_parts(id, Some(path), content))
+    }
+
+    pub fn from_parts(id: u64, path: Option<PathBuf>, content: String) -> Self {
+        let language = detect_language(path.as_deref());
+        let (view_mode, table_delimiter) = match Delimiter::from_language(&language) {
+            Some(delim) => (ViewMode::Table, delim),
+            None => (ViewMode::Text, Delimiter::Comma),
+        };
+        Self {
             id,
-            path: Some(path),
+            path,
             saved_content: content.clone(),
             content,
             language,
             cursor_char_index: 0,
-        })
+            view_mode,
+            table_delimiter,
+            table_has_header: true,
+            table_cache: None,
+            active_cell: None,
+        }
     }
 
     pub fn display_name(&self) -> String {
@@ -57,6 +88,12 @@ impl Document {
     pub fn save_to_path(&mut self, path: PathBuf) -> io::Result<()> {
         fs::write(&path, &self.content)?;
         self.language = detect_language(Some(&path));
+        if let Some(delim) = Delimiter::from_language(&self.language) {
+            if self.table_delimiter != delim {
+                self.table_delimiter = delim;
+                self.table_cache = None;
+            }
+        }
         self.path = Some(path);
         self.saved_content = self.content.clone();
         Ok(())
@@ -86,6 +123,59 @@ impl Document {
 
     pub fn cursor_line_col(&self) -> (usize, usize) {
         cursor_line_col(&self.content, self.cursor_char_index)
+    }
+
+    pub fn ensure_table_cache(&mut self) -> &mut TableData {
+        if self
+            .table_cache
+            .as_ref()
+            .is_some_and(|cache| cache.delimiter != self.table_delimiter)
+        {
+            self.table_cache = None;
+        }
+        let content = &self.content;
+        let delimiter = self.table_delimiter;
+        self.table_cache
+            .get_or_insert_with(|| TableData::parse(content, delimiter))
+    }
+
+    pub fn invalidate_table_cache(&mut self) {
+        self.table_cache = None;
+    }
+
+    pub fn sync_content_from_table(&mut self) {
+        if let Some(table) = &self.table_cache {
+            self.content = table.serialize();
+        }
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode) {
+        self.view_mode = mode;
+        if mode == ViewMode::Table {
+            self.ensure_table_cache();
+        }
+    }
+
+    pub fn toggle_view_mode(&mut self) {
+        let next = match self.view_mode {
+            ViewMode::Text => ViewMode::Table,
+            ViewMode::Table => ViewMode::Text,
+        };
+        self.set_view_mode(next);
+    }
+
+    pub fn set_table_delimiter(&mut self, delimiter: Delimiter) {
+        if self.table_delimiter != delimiter {
+            self.table_delimiter = delimiter;
+            self.table_cache = None;
+            self.active_cell = None;
+        }
+    }
+
+    pub fn table_dimensions(&self) -> Option<(usize, usize)> {
+        self.table_cache
+            .as_ref()
+            .map(|t| (t.rows.len(), t.column_count))
     }
 }
 
@@ -202,6 +292,8 @@ pub fn detect_language(path: Option<&Path>) -> String {
         Some("sh" | "bash" | "zsh") => "sh",
         Some("sql") => "sql",
         Some("xml") => "xml",
+        Some("csv") => "csv",
+        Some("tsv") => "tsv",
         _ => "txt",
     }
     .to_owned()
@@ -228,6 +320,8 @@ pub fn language_display_name(ext: &str) -> &'static str {
         "sh" => "Shell",
         "sql" => "SQL",
         "xml" => "XML",
+        "csv" => "CSV",
+        "tsv" => "TSV",
         _ => "Plain Text",
     }
 }
@@ -263,8 +357,54 @@ mod tests {
         assert_eq!(detect_language(Some(Path::new("main.rs"))), "rs");
         assert_eq!(detect_language(Some(Path::new("Cargo.TOML"))), "toml");
         assert_eq!(detect_language(Some(Path::new("README.md"))), "md");
+        assert_eq!(detect_language(Some(Path::new("data.csv"))), "csv");
+        assert_eq!(detect_language(Some(Path::new("data.TSV"))), "tsv");
         assert_eq!(detect_language(Some(Path::new("notes.unknown"))), "txt");
         assert_eq!(detect_language(None), "txt");
+    }
+
+    #[test]
+    fn from_parts_should_default_to_table_view_for_csv_and_tsv() {
+        let csv_doc = Document::from_parts(
+            1,
+            Some(PathBuf::from("sample.csv")),
+            "a,b\n1,2\n".to_owned(),
+        );
+        assert_eq!(csv_doc.view_mode, ViewMode::Table);
+        assert_eq!(csv_doc.table_delimiter, Delimiter::Comma);
+        assert!(csv_doc.table_has_header);
+        assert!(!csv_doc.is_dirty());
+
+        let tsv_doc = Document::from_parts(
+            2,
+            Some(PathBuf::from("sample.tsv")),
+            "a\tb\n1\t2\n".to_owned(),
+        );
+        assert_eq!(tsv_doc.view_mode, ViewMode::Table);
+        assert_eq!(tsv_doc.table_delimiter, Delimiter::Tab);
+        assert!(!tsv_doc.is_dirty());
+
+        let txt_doc = Document::from_parts(
+            3,
+            Some(PathBuf::from("notes.txt")),
+            "hello".to_owned(),
+        );
+        assert_eq!(txt_doc.view_mode, ViewMode::Text);
+    }
+
+    #[test]
+    fn ensure_table_cache_should_not_mark_document_dirty() {
+        let mut doc = Document::from_parts(
+            1,
+            Some(PathBuf::from("items.csv")),
+            "name,price\napple,100\n".to_owned(),
+        );
+        {
+            let table = doc.ensure_table_cache();
+            assert_eq!(table.rows.len(), 2);
+            assert_eq!(table.cell(1, 0), "apple");
+        }
+        assert!(!doc.is_dirty());
     }
 
     #[test]

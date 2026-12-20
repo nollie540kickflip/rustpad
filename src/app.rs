@@ -3,15 +3,16 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use rfd::FileDialog;
 
-use crate::editor::document::TabManager;
+use crate::editor::document::{TabManager, ViewMode};
 use crate::editor::search::SearchState;
 use crate::ui::editor_view::show_editor_view;
 use crate::ui::menu_bar::{handle_shortcuts, show_menu_bar, MenuAction};
 use crate::ui::search_bar::{show_search_bar, SearchBarAction};
-use crate::ui::status_bar::show_status_bar;
+use crate::ui::status_bar::{show_status_bar, StatusBarAction};
 use crate::ui::tab_bar::{
     show_close_confirm_dialog, show_tab_bar, CloseDialogAction, TabAction,
 };
+use crate::ui::table_view::show_table_view;
 
 const DEFAULT_FONT_SIZE: f32 = 15.0;
 const MIN_FONT_SIZE: f32 = 10.0;
@@ -80,9 +81,10 @@ impl EditorApp {
                 "コード・テキスト",
                 &[
                     "rs", "toml", "txt", "md", "json", "yaml", "yml", "py", "js", "ts", "html",
-                    "css", "c", "cpp", "go",
+                    "css", "c", "cpp", "go", "csv", "tsv",
                 ],
             )
+            .add_filter("CSV / TSV", &["csv", "tsv"])
             .add_filter("すべてのファイル", &["*"])
             .pick_file()
         {
@@ -198,6 +200,13 @@ impl EditorApp {
             MenuAction::ToggleTheme => {
                 self.dark_mode = !self.dark_mode;
             }
+            MenuAction::ToggleViewMode => {
+                self.tabs.active_doc_mut().toggle_view_mode();
+            }
+            MenuAction::ToggleTableHeader => {
+                let doc = self.tabs.active_doc_mut();
+                doc.table_has_header = !doc.table_has_header;
+            }
         }
     }
 
@@ -295,7 +304,13 @@ impl eframe::App for EditorApp {
             self.handle_menu_action(ctx, action);
         }
 
-        if let Some(action) = show_menu_bar(ctx, self.dark_mode) {
+        let (active_view_mode, active_has_header) = {
+            let doc = self.tabs.active_doc();
+            (doc.view_mode, doc.table_has_header)
+        };
+        if let Some(action) =
+            show_menu_bar(ctx, self.dark_mode, active_view_mode, active_has_header)
+        {
             self.handle_menu_action(ctx, action);
         }
 
@@ -333,12 +348,16 @@ impl eframe::App for EditorApp {
                 SearchBarAction::ReplaceOne => {
                     let doc = self.tabs.active_doc_mut();
                     if self.search.replace_current(&mut doc.content) {
+                        doc.invalidate_table_cache();
                         self.set_status("1 件置換しました");
                     }
                 }
                 SearchBarAction::ReplaceAll => {
                     let doc = self.tabs.active_doc_mut();
                     let count = self.search.replace_all(&mut doc.content);
+                    if count > 0 {
+                        doc.invalidate_table_cache();
+                    }
                     self.set_status(format!("{} 件すべて置換しました", count));
                 }
                 SearchBarAction::Close => {
@@ -348,20 +367,49 @@ impl eframe::App for EditorApp {
         }
 
         let status_text = self.current_status().map(ToOwned::to_owned);
-        show_status_bar(
+        if let Some(status_action) = show_status_bar(
             ctx,
             self.tabs.active_doc(),
             self.font_size,
             status_text.as_deref(),
-            &mut self.dark_mode,
-        );
+            self.dark_mode,
+        ) {
+            match status_action {
+                StatusBarAction::ToggleTheme => {
+                    self.dark_mode = !self.dark_mode;
+                }
+                StatusBarAction::ToggleViewMode => {
+                    self.tabs.active_doc_mut().toggle_view_mode();
+                }
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0))
             .show(ctx, |ui| {
                 let doc = self.tabs.active_doc_mut();
-                let changed =
-                    show_editor_view(ui, doc, &mut self.search, self.font_size, self.dark_mode);
+                let changed = match doc.view_mode {
+                    ViewMode::Text => {
+                        let text_changed = show_editor_view(
+                            ui,
+                            doc,
+                            &mut self.search,
+                            self.font_size,
+                            self.dark_mode,
+                        );
+                        if text_changed {
+                            doc.invalidate_table_cache();
+                        }
+                        text_changed
+                    }
+                    ViewMode::Table => show_table_view(
+                        ui,
+                        doc,
+                        &mut self.search,
+                        self.font_size,
+                        self.dark_mode,
+                    ),
+                };
                 if changed && self.search.is_open {
                     let content = doc.content.clone();
                     self.search.refresh_matches(&content);

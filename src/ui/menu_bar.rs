@@ -1,5 +1,7 @@
 use eframe::egui;
 
+use crate::editor::document::ViewMode;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     NewTab,
@@ -14,6 +16,8 @@ pub enum MenuAction {
     ZoomOut,
     ZoomReset,
     ToggleTheme,
+    ToggleViewMode,
+    ToggleTableHeader,
 }
 
 pub fn handle_shortcuts(ctx: &egui::Context) -> Option<MenuAction> {
@@ -81,11 +85,22 @@ pub fn handle_shortcuts(ctx: &egui::Context) -> Option<MenuAction> {
         )) {
             return Some(MenuAction::ZoomReset);
         }
+        if i.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::E,
+        )) {
+            return Some(MenuAction::ToggleViewMode);
+        }
         None
     })
 }
 
-pub fn show_menu_bar(ctx: &egui::Context, dark_mode: bool) -> Option<MenuAction> {
+pub fn show_menu_bar(
+    ctx: &egui::Context,
+    dark_mode: bool,
+    view_mode: ViewMode,
+    table_has_header: bool,
+) -> Option<MenuAction> {
     let mut action = None;
 
     egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
@@ -151,6 +166,24 @@ pub fn show_menu_bar(ctx: &egui::Context, dark_mode: bool) -> Option<MenuAction>
                 };
                 if ui.button(theme_label).clicked() {
                     action = Some(MenuAction::ToggleTheme);
+                    ui.close_menu();
+                }
+                ui.separator();
+                let view_label = match view_mode {
+                    ViewMode::Text => "列表示（テーブル）へ切替 (Ctrl+Shift+E)",
+                    ViewMode::Table => "テキスト表示へ切替 (Ctrl+Shift+E)",
+                };
+                if ui.button(view_label).clicked() {
+                    action = Some(MenuAction::ToggleViewMode);
+                    ui.close_menu();
+                }
+                let header_label = if table_has_header {
+                    "✓ 1行目をヘッダーとして扱う"
+                } else {
+                    "   1行目をヘッダーとして扱う"
+                };
+                if ui.button(header_label).clicked() {
+                    action = Some(MenuAction::ToggleTableHeader);
                     ui.close_menu();
                 }
             });
