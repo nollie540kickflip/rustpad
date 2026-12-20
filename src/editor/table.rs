@@ -263,6 +263,124 @@ impl TableData {
             text.to_lowercase().contains(&query.to_lowercase())
         }
     }
+
+    /// Extracts the specified columns across all rows using the table's delimiter and line ending.
+    pub fn extract_columns(&self, cols: &[usize]) -> String {
+        let valid_cols = normalize_column_indices(cols, self.column_count);
+        if valid_cols.is_empty() || self.rows.is_empty() {
+            return String::new();
+        }
+
+        let delim_char = self.delimiter.as_char();
+        let newline = self.line_ending.as_str();
+        let mut out = String::new();
+
+        for (row_idx, row) in self.rows.iter().enumerate() {
+            if row_idx > 0 {
+                out.push_str(newline);
+            }
+            for (pos, &col_idx) in valid_cols.iter().enumerate() {
+                if pos > 0 {
+                    out.push(delim_char);
+                }
+                let cell = row.get(col_idx).map(String::as_str).unwrap_or("");
+                write_escaped_field(&mut out, cell, delim_char);
+            }
+        }
+
+        out
+    }
+
+    /// Removes the specified columns from every row and returns `true` if any column was deleted.
+    pub fn delete_columns(&mut self, cols: &[usize]) -> bool {
+        let valid_cols = normalize_column_indices(cols, self.column_count);
+        if valid_cols.is_empty() {
+            return false;
+        }
+
+        for row in &mut self.rows {
+            for &col_idx in valid_cols.iter().rev() {
+                if col_idx < row.len() {
+                    row.remove(col_idx);
+                }
+            }
+        }
+
+        self.recompute_column_count();
+        true
+    }
+
+    /// Extracts and deletes the specified columns, returning the extracted text if non-empty.
+    pub fn cut_columns(&mut self, cols: &[usize]) -> Option<String> {
+        let valid_cols = normalize_column_indices(cols, self.column_count);
+        if valid_cols.is_empty() {
+            return None;
+        }
+        let extracted = self.extract_columns(&valid_cols);
+        self.delete_columns(&valid_cols);
+        Some(extracted)
+    }
+
+    /// Parses `text` with the current delimiter and inserts its columns at `insert_at`.
+    /// Returns the number of inserted columns.
+    pub fn insert_columns_from_text(&mut self, insert_at: usize, text: &str) -> usize {
+        let parsed = Self::parse(text, self.delimiter);
+        if parsed.rows.is_empty() || parsed.column_count == 0 {
+            return 0;
+        }
+
+        let insert_cols = parsed.column_count;
+        let pos = insert_at.min(self.column_count);
+
+        if parsed.rows.len() > self.rows.len() {
+            let base_cols = self.column_count;
+            self.rows
+                .resize_with(parsed.rows.len(), || vec![String::new(); base_cols]);
+        }
+
+        for (row_idx, row) in self.rows.iter_mut().enumerate() {
+            if row.len() < pos {
+                row.resize(pos, String::new());
+            }
+            let new_cells = (0..insert_cols).map(|c| {
+                parsed
+                    .rows
+                    .get(row_idx)
+                    .and_then(|r| r.get(c))
+                    .cloned()
+                    .unwrap_or_default()
+            });
+            row.splice(pos..pos, new_cells);
+        }
+
+        self.recompute_column_count();
+        insert_cols
+    }
+}
+
+/// Converts a 0-based column index to spreadsheet-style letters (`0 -> "A"`, `26 -> "AA"`).
+pub fn column_letter(mut col_idx: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        let rem = (col_idx % 26) as u8;
+        chars.push((b'A' + rem) as char);
+        if col_idx < 26 {
+            break;
+        }
+        col_idx = col_idx / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn normalize_column_indices(cols: &[usize], column_count: usize) -> Vec<usize> {
+    let mut valid: Vec<usize> = cols
+        .iter()
+        .copied()
+        .filter(|&c| c < column_count)
+        .collect();
+    valid.sort_unstable();
+    valid.dedup();
+    valid
 }
 
 /// Maps a byte offset in raw CSV/TSV content to the 0-based logical record (row) index,
@@ -430,5 +548,49 @@ mod tests {
             logical_row_for_byte_offset(input, last_offset, Delimiter::Comma),
             2
         );
+    }
+
+    #[test]
+    fn column_letter_should_format_spreadsheet_labels() {
+        assert_eq!(column_letter(0), "A");
+        assert_eq!(column_letter(25), "Z");
+        assert_eq!(column_letter(26), "AA");
+        assert_eq!(column_letter(27), "AB");
+    }
+
+    #[test]
+    fn extract_and_delete_columns_should_support_multiple_and_quoted_columns() {
+        let mut table = TableData::parse(
+            "id,name,note,price\n1,\"Alice, Jr.\",ok,100\n2,Bob,good,200",
+            Delimiter::Comma,
+        );
+
+        let extracted = table.extract_columns(&[3, 1]);
+        assert_eq!(extracted, "name,price\n\"Alice, Jr.\",100\nBob,200");
+
+        assert!(table.delete_columns(&[1, 3]));
+        assert_eq!(table.column_count, 2);
+        assert_eq!(table.serialize(), "id,note\n1,ok\n2,good");
+    }
+
+    #[test]
+    fn cut_and_insert_columns_should_move_column_cleanly() {
+        let mut table = TableData::parse("a,b,c\n1,2,3\n4,5,6", Delimiter::Comma);
+        let cut = table.cut_columns(&[2]).unwrap_or_default();
+        assert_eq!(cut, "c\n3\n6");
+        assert_eq!(table.serialize(), "a,b\n1,2\n4,5");
+
+        let inserted = table.insert_columns_from_text(0, &cut);
+        assert_eq!(inserted, 1);
+        assert_eq!(table.serialize(), "c,a,b\n3,1,2\n6,4,5");
+    }
+
+    #[test]
+    fn insert_columns_from_text_should_expand_rows_when_pasted_has_more_rows() {
+        let mut table = TableData::parse("a\n1", Delimiter::Comma);
+        let inserted = table.insert_columns_from_text(1, "b\n2\n3");
+        assert_eq!(inserted, 1);
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.serialize(), "a,b\n1,2\n,3");
     }
 }

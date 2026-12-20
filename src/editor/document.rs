@@ -24,6 +24,8 @@ pub struct Document {
     pub table_has_header: bool,
     pub table_cache: Option<TableData>,
     pub active_cell: Option<(usize, usize)>,
+    pub selected_columns: Vec<usize>,
+    pub column_selection_anchor: Option<usize>,
     pub rect_selection: Option<RectSelection>,
     pub rect_dragging: bool,
 }
@@ -42,6 +44,8 @@ impl Document {
             table_has_header: true,
             table_cache: None,
             active_cell: None,
+            selected_columns: Vec::new(),
+            column_selection_anchor: None,
             rect_selection: None,
             rect_dragging: false,
         }
@@ -70,6 +74,8 @@ impl Document {
             table_has_header: true,
             table_cache: None,
             active_cell: None,
+            selected_columns: Vec::new(),
+            column_selection_anchor: None,
             rect_selection: None,
             rect_dragging: false,
         }
@@ -158,15 +164,58 @@ impl Document {
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
         self.view_mode = mode;
-        if mode == ViewMode::Table {
-            self.clear_rect_selection();
-            self.ensure_table_cache();
+        match mode {
+            ViewMode::Table => {
+                self.clear_rect_selection();
+                self.ensure_table_cache();
+            }
+            ViewMode::Text => {
+                self.clear_column_selection();
+            }
         }
     }
 
     pub fn clear_rect_selection(&mut self) {
         self.rect_selection = None;
         self.rect_dragging = false;
+    }
+
+    pub fn clear_column_selection(&mut self) {
+        self.selected_columns.clear();
+        self.column_selection_anchor = None;
+    }
+
+    pub fn select_column_single(&mut self, col: usize) {
+        self.selected_columns.clear();
+        self.selected_columns.push(col);
+        self.column_selection_anchor = Some(col);
+    }
+
+    pub fn select_column_range(&mut self, col: usize) {
+        let anchor = self.column_selection_anchor.unwrap_or(col);
+        let start = anchor.min(col);
+        let end = anchor.max(col);
+        self.selected_columns = (start..=end).collect();
+        self.column_selection_anchor = Some(anchor);
+    }
+
+    pub fn toggle_column_selection(&mut self, col: usize) {
+        if let Some(pos) = self.selected_columns.iter().position(|&c| c == col) {
+            self.selected_columns.remove(pos);
+        } else {
+            self.selected_columns.push(col);
+            self.selected_columns.sort_unstable();
+        }
+        self.column_selection_anchor = Some(col);
+    }
+
+    pub fn clamp_column_selection(&mut self, max_cols: usize) {
+        self.selected_columns.retain(|&c| c < max_cols);
+        if let Some(anchor) = self.column_selection_anchor {
+            if anchor >= max_cols {
+                self.column_selection_anchor = self.selected_columns.last().copied();
+            }
+        }
     }
 
     pub fn toggle_view_mode(&mut self) {
@@ -182,6 +231,7 @@ impl Document {
             self.table_delimiter = delimiter;
             self.table_cache = None;
             self.active_cell = None;
+            self.clear_column_selection();
         }
     }
 
@@ -418,6 +468,26 @@ mod tests {
             assert_eq!(table.cell(1, 0), "apple");
         }
         assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn column_selection_should_support_single_range_toggle_and_clamp() {
+        let mut doc = Document::from_parts(
+            1,
+            Some(PathBuf::from("data.csv")),
+            "a,b,c,d\n1,2,3,4".to_owned(),
+        );
+        doc.select_column_single(1);
+        assert_eq!(doc.selected_columns, vec![1]);
+
+        doc.select_column_range(3);
+        assert_eq!(doc.selected_columns, vec![1, 2, 3]);
+
+        doc.toggle_column_selection(2);
+        assert_eq!(doc.selected_columns, vec![1, 3]);
+
+        doc.clamp_column_selection(2);
+        assert_eq!(doc.selected_columns, vec![1]);
     }
 
     #[test]

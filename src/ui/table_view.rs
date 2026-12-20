@@ -3,19 +3,36 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::editor::document::{Document, ViewMode};
 use crate::editor::search::SearchState;
-use crate::editor::table::{logical_row_for_byte_offset, Delimiter};
+use crate::editor::table::{column_letter, logical_row_for_byte_offset, Delimiter};
 
-/// Renders the editable CSV/TSV table view. Returns `true` if `doc.content` was modified.
+/// Result of rendering the table view for a single frame.
+pub struct TableViewOutcome {
+    pub changed: bool,
+    pub status_message: Option<String>,
+}
+
+enum ColumnAction {
+    Copy(Vec<usize>),
+    Cut(Vec<usize>),
+    Delete(Vec<usize>),
+    PasteAt { insert_at: usize, text: String },
+}
+
+/// Renders the editable CSV/TSV table view with multi-column selection,
+/// cut/copy/delete, and column paste support.
 pub fn show_table_view(
     ui: &mut egui::Ui,
     doc: &mut Document,
     search: &mut SearchState,
+    column_clipboard: &mut Option<String>,
     font_size: f32,
     dark_mode: bool,
-) -> bool {
+) -> TableViewOutcome {
     let mut changed = false;
+    let mut status_message: Option<String> = None;
     let mut add_row_clicked = false;
     let mut add_col_clicked = false;
+    let mut pending_col_action = handle_column_keyboard_events(ui.ctx(), doc);
 
     let toolbar_bg = if dark_mode {
         egui::Color32::from_rgb(36, 39, 46)
@@ -27,7 +44,7 @@ pub fn show_table_view(
         .fill(toolbar_bg)
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("📝 テキスト表示へ").clicked() {
                     doc.set_view_mode(ViewMode::Text);
                 }
@@ -35,13 +52,19 @@ pub fn show_table_view(
                 ui.separator();
                 ui.label("区切り:");
                 if ui
-                    .selectable_label(doc.table_delimiter == Delimiter::Comma, Delimiter::Comma.label())
+                    .selectable_label(
+                        doc.table_delimiter == Delimiter::Comma,
+                        Delimiter::Comma.label(),
+                    )
                     .clicked()
                 {
                     doc.set_table_delimiter(Delimiter::Comma);
                 }
                 if ui
-                    .selectable_label(doc.table_delimiter == Delimiter::Tab, Delimiter::Tab.label())
+                    .selectable_label(
+                        doc.table_delimiter == Delimiter::Tab,
+                        Delimiter::Tab.label(),
+                    )
                     .clicked()
                 {
                     doc.set_table_delimiter(Delimiter::Tab);
@@ -57,6 +80,62 @@ pub fn show_table_view(
                 if ui.button("+ 列追加").clicked() {
                     add_col_clicked = true;
                 }
+
+                if !doc.selected_columns.is_empty() {
+                    ui.separator();
+                    let sel_label = format_selected_columns(&doc.selected_columns);
+                    ui.label(egui::RichText::new(format!("選択: {}", sel_label)).strong());
+
+                    if ui
+                        .button("✂ 切り取り")
+                        .on_hover_text("選択列を切り取り (Ctrl+X)")
+                        .clicked()
+                    {
+                        pending_col_action = Some(ColumnAction::Cut(doc.selected_columns.clone()));
+                    }
+                    if ui
+                        .button("📋 コピー")
+                        .on_hover_text("選択列をコピー (Ctrl+C)")
+                        .clicked()
+                    {
+                        pending_col_action = Some(ColumnAction::Copy(doc.selected_columns.clone()));
+                    }
+                    if ui
+                        .button("🗑 削除")
+                        .on_hover_text("選択列を削除 (Delete)")
+                        .clicked()
+                    {
+                        pending_col_action =
+                            Some(ColumnAction::Delete(doc.selected_columns.clone()));
+                    }
+
+                    if let Some(clip) = column_clipboard.as_ref() {
+                        if let (Some(&first), Some(&last)) =
+                            (doc.selected_columns.first(), doc.selected_columns.last())
+                        {
+                            if ui
+                                .button("⬅ 左に貼付")
+                                .on_hover_text("選択列の左側に列として貼り付け")
+                                .clicked()
+                            {
+                                pending_col_action = Some(ColumnAction::PasteAt {
+                                    insert_at: first,
+                                    text: clip.clone(),
+                                });
+                            }
+                            if ui
+                                .button("➡ 右に貼付")
+                                .on_hover_text("選択列の右側に列として貼り付け")
+                                .clicked()
+                            {
+                                pending_col_action = Some(ColumnAction::PasteAt {
+                                    insert_at: last + 1,
+                                    text: clip.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
             });
         });
 
@@ -64,7 +143,10 @@ pub fn show_table_view(
 
     // If the user just clicked "テキスト表示へ", skip rendering the table this frame.
     if doc.view_mode != ViewMode::Table {
-        return false;
+        return TableViewOutcome {
+            changed: false,
+            status_message: None,
+        };
     }
 
     let search_active = search.is_open && !search.query.is_empty();
@@ -91,6 +173,16 @@ pub fn show_table_view(
         changed = true;
     }
 
+    if let Some(action) = pending_col_action.take() {
+        let (did_change, msg) = apply_column_action(ui.ctx(), doc, column_clipboard, action);
+        if did_change {
+            changed = true;
+        }
+        if msg.is_some() {
+            status_message = msg;
+        }
+    }
+
     let doc_id = doc.id;
     let delimiter = doc.table_delimiter;
     let has_header_setting = doc.table_has_header;
@@ -100,6 +192,7 @@ pub fn show_table_view(
         let table = doc.ensure_table_cache();
         (table.rows.len(), table.column_count)
     };
+    doc.clamp_column_selection(col_count);
 
     if row_count == 0 {
         ui.centered_and_justified(|ui| {
@@ -114,7 +207,10 @@ pub fn show_table_view(
                 }
             });
         });
-        return changed;
+        return TableViewOutcome {
+            changed,
+            status_message,
+        };
     }
 
     let has_header = has_header_setting && row_count > 0;
@@ -123,7 +219,11 @@ pub fn show_table_view(
     let body_row_count = row_count.saturating_sub(body_row_offset);
 
     let row_height = (font_size + 12.0).max(26.0);
-    let header_height = (font_size + 14.0).max(28.0);
+    let header_height = if has_header {
+        row_height + 24.0
+    } else {
+        26.0
+    };
 
     let scroll_to_body_row = scroll_to_logical_row.and_then(|logical_row| {
         if has_header {
@@ -138,15 +238,36 @@ pub fn show_table_view(
     } else {
         egui::Color32::from_rgb(255, 238, 150)
     };
+    let selected_col_bg = if dark_mode {
+        egui::Color32::from_rgba_unmultiplied(60, 120, 210, 55)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(66, 140, 245, 45)
+    };
+    let selected_header_bg = if dark_mode {
+        egui::Color32::from_rgb(52, 108, 192)
+    } else {
+        egui::Color32::from_rgb(66, 133, 244)
+    };
+    let unselected_header_bg = if dark_mode {
+        egui::Color32::from_rgb(44, 48, 58)
+    } else {
+        egui::Color32::from_rgb(228, 232, 240)
+    };
     let line_num_color = if dark_mode {
         egui::Color32::from_rgb(130, 136, 148)
     } else {
         egui::Color32::from_rgb(120, 126, 138)
     };
 
+    let selected_cols_snapshot = doc.selected_columns.clone();
+    let has_clipboard = column_clipboard.is_some();
+
     let mut pending_cell_edit: Option<(usize, usize, String)> = None;
     let mut pending_delete_row: Option<usize> = None;
     let mut new_active_cell: Option<(usize, usize)> = None;
+    let mut pending_col_click: Option<(usize, bool, bool)> = None;
+    let mut pending_right_click_select: Option<usize> = None;
+    let mut deferred_col_action: Option<ColumnAction> = None;
 
     let table_ref = doc.ensure_table_cache();
 
@@ -172,58 +293,148 @@ pub fn show_table_view(
             builder
                 .header(header_height, |mut header| {
                     header.col(|ui| {
-                        let label = if has_header { "1" } else { "#" };
-                        let resp = ui.label(
-                            egui::RichText::new(label)
-                                .monospace()
-                                .strong()
-                                .color(line_num_color),
-                        );
-                        if has_header {
-                            resp.context_menu(|ui| {
-                                if ui.button("この行を削除").clicked() {
-                                    pending_delete_row = Some(0);
-                                    ui.close_menu();
-                                }
-                            });
-                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("#")
+                                    .monospace()
+                                    .strong()
+                                    .color(line_num_color),
+                            );
+                            if has_header {
+                                let resp = ui.label(
+                                    egui::RichText::new("1")
+                                        .monospace()
+                                        .strong()
+                                        .color(line_num_color),
+                                );
+                                resp.context_menu(|ui| {
+                                    if ui.button("この行を削除").clicked() {
+                                        pending_delete_row = Some(0);
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        });
                     });
 
                     for col_idx in 0..display_cols {
+                        let is_col_selected = selected_cols_snapshot.binary_search(&col_idx).is_ok();
                         header.col(|ui| {
-                            if has_header {
-                                let mut buf = table_ref.cell(0, col_idx).to_owned();
-                                let is_match = search_active
-                                    && table_ref.cell_matches(
-                                        0,
-                                        col_idx,
-                                        &search.query,
-                                        search.case_sensitive,
+                            ui.vertical(|ui| {
+                                let letter = column_letter(col_idx);
+                                let text_color = if is_col_selected {
+                                    egui::Color32::WHITE
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let btn_fill = if is_col_selected {
+                                    selected_header_bg
+                                } else {
+                                    unselected_header_bg
+                                };
+
+                                let col_btn = ui.add_sized(
+                                    egui::vec2(ui.available_width(), 20.0),
+                                    egui::Button::new(
+                                        egui::RichText::new(&letter)
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(text_color),
+                                    )
+                                    .fill(btn_fill),
+                                );
+
+                                if col_btn.clicked() {
+                                    let (shift, cmd) = ui.input(|i| {
+                                        (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl)
+                                    });
+                                    pending_col_click = Some((col_idx, shift, cmd));
+                                }
+
+                                if col_btn.secondary_clicked() && !is_col_selected {
+                                    pending_right_click_select = Some(col_idx);
+                                }
+
+                                col_btn.context_menu(|ui| {
+                                    let target_cols = if is_col_selected {
+                                        selected_cols_snapshot.clone()
+                                    } else {
+                                        vec![col_idx]
+                                    };
+                                    let first_col =
+                                        target_cols.first().copied().unwrap_or(col_idx);
+                                    let last_col = target_cols.last().copied().unwrap_or(col_idx);
+
+                                    if ui.button("列を切り取り (Ctrl+X)").clicked() {
+                                        deferred_col_action = Some(ColumnAction::Cut(target_cols));
+                                        ui.close_menu();
+                                    } else if ui.button("列をコピー (Ctrl+C)").clicked() {
+                                        deferred_col_action =
+                                            Some(ColumnAction::Copy(target_cols));
+                                        ui.close_menu();
+                                    } else if ui.button("列を削除 (Delete)").clicked() {
+                                        deferred_col_action =
+                                            Some(ColumnAction::Delete(target_cols));
+                                        ui.close_menu();
+                                    } else {
+                                        ui.separator();
+                                        let paste_left = ui.add_enabled(
+                                            has_clipboard,
+                                            egui::Button::new("左に列を貼り付け"),
+                                        );
+                                        if paste_left.clicked() {
+                                            if let Some(clip) = column_clipboard.as_ref() {
+                                                deferred_col_action = Some(ColumnAction::PasteAt {
+                                                    insert_at: first_col,
+                                                    text: clip.clone(),
+                                                });
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        let paste_right = ui.add_enabled(
+                                            has_clipboard,
+                                            egui::Button::new("右に列を貼り付け"),
+                                        );
+                                        if paste_right.clicked() {
+                                            if let Some(clip) = column_clipboard.as_ref() {
+                                                deferred_col_action = Some(ColumnAction::PasteAt {
+                                                    insert_at: last_col + 1,
+                                                    text: clip.clone(),
+                                                });
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+
+                                if has_header {
+                                    let mut buf = table_ref.cell(0, col_idx).to_owned();
+                                    let is_match = search_active
+                                        && table_ref.cell_matches(
+                                            0,
+                                            col_idx,
+                                            &search.query,
+                                            search.case_sensitive,
+                                        );
+                                    let bg = if is_match {
+                                        Some(match_bg)
+                                    } else if is_col_selected {
+                                        Some(selected_col_bg)
+                                    } else {
+                                        None
+                                    };
+                                    let resp = render_cell_editor(
+                                        ui, &mut buf, doc_id, 0, col_idx, font_size, bg, true,
                                     );
-                                let resp = render_cell_editor(
-                                    ui,
-                                    &mut buf,
-                                    doc_id,
-                                    0,
-                                    col_idx,
-                                    font_size,
-                                    is_match.then_some(match_bg),
-                                    true,
-                                );
-                                if resp.gained_focus() || resp.has_focus() {
-                                    new_active_cell = Some((0, col_idx));
+                                    if resp.gained_focus() || resp.has_focus() {
+                                        new_active_cell = Some((0, col_idx));
+                                    }
+                                    if resp.changed() {
+                                        pending_cell_edit = Some((0, col_idx, buf));
+                                    }
                                 }
-                                if resp.changed() {
-                                    pending_cell_edit = Some((0, col_idx, buf));
-                                }
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(format!("Col {}", col_idx + 1))
-                                        .monospace()
-                                        .strong()
-                                        .size(font_size * 0.92),
-                                );
-                            }
+                            });
                         });
                     }
                 })
@@ -246,6 +457,8 @@ pub fn show_table_view(
                         });
 
                         for col_idx in 0..display_cols {
+                            let is_col_selected =
+                                selected_cols_snapshot.binary_search(&col_idx).is_ok();
                             row.col(|ui| {
                                 let mut buf = table_ref.cell(actual_row, col_idx).to_owned();
                                 let is_match = search_active
@@ -255,15 +468,15 @@ pub fn show_table_view(
                                         &search.query,
                                         search.case_sensitive,
                                     );
+                                let bg = if is_match {
+                                    Some(match_bg)
+                                } else if is_col_selected {
+                                    Some(selected_col_bg)
+                                } else {
+                                    None
+                                };
                                 let resp = render_cell_editor(
-                                    ui,
-                                    &mut buf,
-                                    doc_id,
-                                    actual_row,
-                                    col_idx,
-                                    font_size,
-                                    is_match.then_some(match_bg),
-                                    false,
+                                    ui, &mut buf, doc_id, actual_row, col_idx, font_size, bg, false,
                                 );
                                 if resp.gained_focus() || resp.has_focus() {
                                     new_active_cell = Some((actual_row, col_idx));
@@ -276,6 +489,30 @@ pub fn show_table_view(
                     });
                 });
         });
+
+    if let Some((col_idx, shift, cmd)) = pending_col_click {
+        surrender_any_focus(ui.ctx());
+        if shift {
+            doc.select_column_range(col_idx);
+        } else if cmd {
+            doc.toggle_column_selection(col_idx);
+        } else {
+            doc.select_column_single(col_idx);
+        }
+    } else if let Some(col_idx) = pending_right_click_select {
+        surrender_any_focus(ui.ctx());
+        doc.select_column_single(col_idx);
+    }
+
+    if let Some(action) = deferred_col_action {
+        let (did_change, msg) = apply_column_action(ui.ctx(), doc, column_clipboard, action);
+        if did_change {
+            changed = true;
+        }
+        if msg.is_some() {
+            status_message = msg;
+        }
+    }
 
     if let Some(cell) = new_active_cell {
         doc.active_cell = Some(cell);
@@ -296,7 +533,141 @@ pub fn show_table_view(
         }
     }
 
-    changed
+    TableViewOutcome {
+        changed,
+        status_message,
+    }
+}
+
+/// Handles keyboard shortcuts for selected columns only when no text input has focus.
+fn handle_column_keyboard_events(ctx: &egui::Context, doc: &mut Document) -> Option<ColumnAction> {
+    if doc.selected_columns.is_empty() {
+        return None;
+    }
+    if ctx.memory(|m| m.focused()).is_some() {
+        return None;
+    }
+
+    let mut action: Option<ColumnAction> = None;
+
+    ctx.input_mut(|input| {
+        let events = std::mem::take(&mut input.events);
+        let mut remaining = Vec::with_capacity(events.len());
+
+        for event in events {
+            match &event {
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
+                    doc.clear_column_selection();
+                }
+                egui::Event::Copy => {
+                    action = Some(ColumnAction::Copy(doc.selected_columns.clone()));
+                }
+                egui::Event::Cut => {
+                    action = Some(ColumnAction::Cut(doc.selected_columns.clone()));
+                }
+                egui::Event::Paste(pasted) => {
+                    let insert_at = doc.selected_columns.last().map(|&c| c + 1).unwrap_or(0);
+                    action = Some(ColumnAction::PasteAt {
+                        insert_at,
+                        text: pasted.clone(),
+                    });
+                }
+                egui::Event::Key {
+                    key: egui::Key::Delete | egui::Key::Backspace,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.command && !modifiers.alt && !modifiers.shift => {
+                    action = Some(ColumnAction::Delete(doc.selected_columns.clone()));
+                }
+                _ => {
+                    remaining.push(event);
+                }
+            }
+        }
+
+        input.events = remaining;
+    });
+
+    action
+}
+
+fn apply_column_action(
+    ctx: &egui::Context,
+    doc: &mut Document,
+    column_clipboard: &mut Option<String>,
+    action: ColumnAction,
+) -> (bool, Option<String>) {
+    match action {
+        ColumnAction::Copy(cols) => {
+            let count = cols.len();
+            let extracted = doc.ensure_table_cache().extract_columns(&cols);
+            ctx.copy_text(extracted.clone());
+            *column_clipboard = Some(extracted);
+            (false, Some(format!("{} 列をコピーしました", count)))
+        }
+        ColumnAction::Cut(cols) => {
+            let count = cols.len();
+            if let Some(extracted) = doc.ensure_table_cache().cut_columns(&cols) {
+                doc.sync_content_from_table();
+                ctx.copy_text(extracted.clone());
+                *column_clipboard = Some(extracted);
+                doc.clear_column_selection();
+                doc.active_cell = None;
+                (true, Some(format!("{} 列を切り取りました", count)))
+            } else {
+                (false, None)
+            }
+        }
+        ColumnAction::Delete(cols) => {
+            let count = cols.len();
+            if doc.ensure_table_cache().delete_columns(&cols) {
+                doc.sync_content_from_table();
+                doc.clear_column_selection();
+                doc.active_cell = None;
+                (true, Some(format!("{} 列を削除しました", count)))
+            } else {
+                (false, None)
+            }
+        }
+        ColumnAction::PasteAt { insert_at, text } => {
+            let inserted = doc
+                .ensure_table_cache()
+                .insert_columns_from_text(insert_at, &text);
+            if inserted > 0 {
+                doc.sync_content_from_table();
+                doc.selected_columns = (insert_at..insert_at + inserted).collect();
+                doc.column_selection_anchor = Some(insert_at);
+                *column_clipboard = Some(text);
+                (true, Some(format!("{} 列を貼り付けました", inserted)))
+            } else {
+                (false, None)
+            }
+        }
+    }
+}
+
+fn surrender_any_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+}
+
+fn format_selected_columns(cols: &[usize]) -> String {
+    if cols.len() <= 4 {
+        cols.iter()
+            .map(|&c| column_letter(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        format!("{} 列", cols.len())
+    }
 }
 
 // Cell editor needs coordinates, font/theme styling, and header flag for unique egui IDs.

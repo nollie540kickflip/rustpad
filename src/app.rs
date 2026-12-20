@@ -29,6 +29,7 @@ pub struct EditorApp {
     allow_close: bool,
     last_window_title: String,
     status_message: Option<(String, Instant)>,
+    column_clipboard: Option<String>,
 }
 
 impl EditorApp {
@@ -52,6 +53,7 @@ impl EditorApp {
             allow_close: false,
             last_window_title: String::new(),
             status_message: initial_status,
+            column_clipboard: None,
         }
     }
 
@@ -351,6 +353,7 @@ impl eframe::App for EditorApp {
                     if self.search.replace_current(&mut doc.content) {
                         doc.invalidate_table_cache();
                         doc.clear_rect_selection();
+                        doc.clear_column_selection();
                         self.set_status("1 件置換しました");
                     }
                 }
@@ -360,6 +363,7 @@ impl eframe::App for EditorApp {
                     if count > 0 {
                         doc.invalidate_table_cache();
                         doc.clear_rect_selection();
+                        doc.clear_column_selection();
                     }
                     self.set_status(format!("{} 件すべて置換しました", count));
                 }
@@ -387,6 +391,7 @@ impl eframe::App for EditorApp {
             }
         }
 
+        let mut table_status_msg: Option<String> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0))
             .show(ctx, |ui| {
@@ -405,19 +410,27 @@ impl eframe::App for EditorApp {
                         }
                         text_changed
                     }
-                    ViewMode::Table => show_table_view(
-                        ui,
-                        doc,
-                        &mut self.search,
-                        self.font_size,
-                        self.dark_mode,
-                    ),
+                    ViewMode::Table => {
+                        let outcome = show_table_view(
+                            ui,
+                            doc,
+                            &mut self.search,
+                            &mut self.column_clipboard,
+                            self.font_size,
+                            self.dark_mode,
+                        );
+                        table_status_msg = outcome.status_message;
+                        outcome.changed
+                    }
                 };
                 if changed && self.search.is_open {
                     let content = doc.content.clone();
                     self.search.refresh_matches(&content);
                 }
             });
+        if let Some(msg) = table_status_msg {
+            self.set_status(msg);
+        }
 
         self.update_window_title(ctx);
     }

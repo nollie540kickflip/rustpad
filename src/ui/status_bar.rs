@@ -92,6 +92,17 @@ pub fn show_status_bar(
                                 egui::RichText::new(format!("セル ({}, {})", r + 1, c + 1)).small(),
                             );
                         }
+                        if !doc.selected_columns.is_empty() {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "選択列: {} 列",
+                                    doc.selected_columns.len()
+                                ))
+                                .small()
+                                .strong(),
+                            );
+                        }
                     }
                     ViewMode::Text => {
                         let (line, col) = doc.cursor_line_col();
