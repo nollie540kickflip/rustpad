@@ -1,0 +1,373 @@
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use rfd::FileDialog;
+
+use crate::editor::document::TabManager;
+use crate::editor::search::SearchState;
+use crate::ui::editor_view::show_editor_view;
+use crate::ui::menu_bar::{handle_shortcuts, show_menu_bar, MenuAction};
+use crate::ui::search_bar::{show_search_bar, SearchBarAction};
+use crate::ui::status_bar::show_status_bar;
+use crate::ui::tab_bar::{
+    show_close_confirm_dialog, show_tab_bar, CloseDialogAction, TabAction,
+};
+
+const DEFAULT_FONT_SIZE: f32 = 15.0;
+const MIN_FONT_SIZE: f32 = 10.0;
+const MAX_FONT_SIZE: f32 = 32.0;
+const STATUS_DURATION: Duration = Duration::from_secs(4);
+
+pub struct EditorApp {
+    tabs: TabManager,
+    search: SearchState,
+    font_size: f32,
+    dark_mode: bool,
+    pending_close_tab: Option<usize>,
+    pending_quit: bool,
+    allow_close: bool,
+    last_window_title: String,
+    status_message: Option<(String, Instant)>,
+}
+
+impl EditorApp {
+    pub fn new(loaded_font: Option<&'static str>) -> Self {
+        let initial_status = if loaded_font.is_some() {
+            Some(("準備完了（日本語フォント読み込み済み）".to_owned(), Instant::now()))
+        } else {
+            Some((
+                "日本語フォントが見つかりませんでした（標準フォントで動作）".to_owned(),
+                Instant::now(),
+            ))
+        };
+
+        Self {
+            tabs: TabManager::new(),
+            search: SearchState::default(),
+            font_size: DEFAULT_FONT_SIZE,
+            dark_mode: true,
+            pending_close_tab: None,
+            pending_quit: false,
+            allow_close: false,
+            last_window_title: String::new(),
+            status_message: initial_status,
+        }
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), Instant::now()));
+    }
+
+    fn current_status(&mut self) -> Option<&str> {
+        if let Some((_, created_at)) = &self.status_message {
+            if created_at.elapsed() > STATUS_DURATION {
+                self.status_message = None;
+            }
+        }
+        self.status_message.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    fn refresh_search_if_open(&mut self) {
+        if self.search.is_open {
+            let content = self.tabs.active_doc().content.clone();
+            self.search.refresh_matches(&content);
+        }
+    }
+
+    fn open_file_dialog(&mut self) {
+        if let Some(path) = FileDialog::new()
+            .add_filter(
+                "コード・テキスト",
+                &[
+                    "rs", "toml", "txt", "md", "json", "yaml", "yml", "py", "js", "ts", "html",
+                    "css", "c", "cpp", "go",
+                ],
+            )
+            .add_filter("すべてのファイル", &["*"])
+            .pick_file()
+        {
+            match self.tabs.open_file(path.clone()) {
+                Ok(_) => {
+                    self.set_status(format!("開きました: {}", path.display()));
+                    self.refresh_search_if_open();
+                }
+                Err(err) => {
+                    self.set_status(format!("ファイルを開けません: {}", err));
+                }
+            }
+        }
+    }
+
+    fn save_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.tabs.len() {
+            return false;
+        }
+        match self.tabs.tabs[index].save() {
+            Ok(Some(path)) => {
+                self.set_status(format!("保存しました: {}", path.display()));
+                true
+            }
+            Ok(None) => self.save_tab_as(index),
+            Err(err) => {
+                self.set_status(format!("保存エラー: {}", err));
+                false
+            }
+        }
+    }
+
+    fn save_tab_as(&mut self, index: usize) -> bool {
+        if index >= self.tabs.tabs.len() {
+            return false;
+        }
+        let suggested = self.tabs.tabs[index].display_name();
+        if let Some(path) = FileDialog::new().set_file_name(&suggested).save_file() {
+            match self.tabs.tabs[index].save_to_path(path.clone()) {
+                Ok(()) => {
+                    self.set_status(format!("保存しました: {}", path.display()));
+                    true
+                }
+                Err(err) => {
+                    self.set_status(format!("保存エラー: {}", err));
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    fn request_close_tab(&mut self, index: usize) {
+        if index >= self.tabs.tabs.len() {
+            return;
+        }
+        if self.tabs.tabs[index].is_dirty() {
+            self.pending_close_tab = Some(index);
+        } else {
+            self.tabs.close_tab(index);
+            self.refresh_search_if_open();
+        }
+    }
+
+    fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        match action {
+            MenuAction::NewTab => {
+                self.tabs.new_tab();
+                self.refresh_search_if_open();
+            }
+            MenuAction::OpenFile => self.open_file_dialog(),
+            MenuAction::Save => {
+                let idx = self.tabs.active;
+                self.save_tab(idx);
+            }
+            MenuAction::SaveAs => {
+                let idx = self.tabs.active;
+                self.save_tab_as(idx);
+            }
+            MenuAction::CloseActiveTab => {
+                let idx = self.tabs.active;
+                self.request_close_tab(idx);
+            }
+            MenuAction::Quit => {
+                if self.tabs.has_any_dirty() {
+                    self.pending_quit = true;
+                    if let Some(dirty_idx) = self.tabs.tabs.iter().position(|d| d.is_dirty()) {
+                        self.pending_close_tab = Some(dirty_idx);
+                    }
+                } else {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            MenuAction::Find => {
+                self.search.open_find();
+                self.refresh_search_if_open();
+            }
+            MenuAction::Replace => {
+                self.search.open_replace();
+                self.refresh_search_if_open();
+            }
+            MenuAction::ZoomIn => {
+                self.font_size = (self.font_size + 1.0).min(MAX_FONT_SIZE);
+            }
+            MenuAction::ZoomOut => {
+                self.font_size = (self.font_size - 1.0).max(MIN_FONT_SIZE);
+            }
+            MenuAction::ZoomReset => {
+                self.font_size = DEFAULT_FONT_SIZE;
+            }
+            MenuAction::ToggleTheme => {
+                self.dark_mode = !self.dark_mode;
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                match self.tabs.open_file(path.clone()) {
+                    Ok(_) => {
+                        self.set_status(format!("開きました: {}", path.display()));
+                        self.refresh_search_if_open();
+                    }
+                    Err(err) => {
+                        self.set_status(format!("ファイルを開けません: {}", err));
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let doc = self.tabs.active_doc();
+        let dirty_mark = if doc.is_dirty() { "● " } else { "" };
+        let title = format!("{}{} - Rustpad", dirty_mark, doc.display_name());
+        if title != self.last_window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_window_title = title;
+        }
+    }
+
+    fn handle_close_confirmation(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.tabs.has_any_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_quit = true;
+            if let Some(dirty_idx) = self.tabs.tabs.iter().position(|d| d.is_dirty()) {
+                self.pending_close_tab = Some(dirty_idx);
+            }
+        }
+
+        if let Some(idx) = self.pending_close_tab {
+            if idx >= self.tabs.tabs.len() {
+                self.pending_close_tab = None;
+                return;
+            }
+            let doc_name = self.tabs.tabs[idx].display_name();
+            if let Some(choice) = show_close_confirm_dialog(ctx, &doc_name) {
+                match choice {
+                    CloseDialogAction::SaveAndClose => {
+                        if self.save_tab(idx) {
+                            self.tabs.close_tab(idx);
+                            self.pending_close_tab = None;
+                            self.continue_pending_quit(ctx);
+                        }
+                    }
+                    CloseDialogAction::DiscardAndClose => {
+                        self.tabs.close_tab(idx);
+                        self.pending_close_tab = None;
+                        self.continue_pending_quit(ctx);
+                    }
+                    CloseDialogAction::Cancel => {
+                        self.pending_close_tab = None;
+                        self.pending_quit = false;
+                    }
+                }
+                self.refresh_search_if_open();
+            }
+        }
+    }
+
+    fn continue_pending_quit(&mut self, ctx: &egui::Context) {
+        if !self.pending_quit {
+            return;
+        }
+        if let Some(next_dirty) = self.tabs.tabs.iter().position(|d| d.is_dirty()) {
+            self.pending_close_tab = Some(next_dirty);
+        } else {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for EditorApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.dark_mode {
+            ctx.set_visuals(egui::Visuals::dark());
+        } else {
+            ctx.set_visuals(egui::Visuals::light());
+        }
+
+        self.handle_dropped_files(ctx);
+        self.handle_close_confirmation(ctx);
+
+        if let Some(action) = handle_shortcuts(ctx) {
+            self.handle_menu_action(ctx, action);
+        }
+
+        if let Some(action) = show_menu_bar(ctx, self.dark_mode) {
+            self.handle_menu_action(ctx, action);
+        }
+
+        if let Some(tab_action) = show_tab_bar(ctx, &self.tabs.tabs, self.tabs.active) {
+            match tab_action {
+                TabAction::Select(idx) => {
+                    if idx < self.tabs.tabs.len() {
+                        self.tabs.active = idx;
+                        self.refresh_search_if_open();
+                    }
+                }
+                TabAction::Close(idx) => self.request_close_tab(idx),
+                TabAction::NewTab => {
+                    self.tabs.new_tab();
+                    self.refresh_search_if_open();
+                }
+            }
+        }
+
+        let search_actions = show_search_bar(ctx, &mut self.search);
+        for action in search_actions {
+            match action {
+                SearchBarAction::QueryChanged => {
+                    self.refresh_search_if_open();
+                    if !self.search.matches.is_empty() {
+                        self.search.jump_to_match_requested = true;
+                    }
+                }
+                SearchBarAction::Next => {
+                    self.search.next_match();
+                }
+                SearchBarAction::Prev => {
+                    self.search.prev_match();
+                }
+                SearchBarAction::ReplaceOne => {
+                    let doc = self.tabs.active_doc_mut();
+                    if self.search.replace_current(&mut doc.content) {
+                        self.set_status("1 件置換しました");
+                    }
+                }
+                SearchBarAction::ReplaceAll => {
+                    let doc = self.tabs.active_doc_mut();
+                    let count = self.search.replace_all(&mut doc.content);
+                    self.set_status(format!("{} 件すべて置換しました", count));
+                }
+                SearchBarAction::Close => {
+                    self.search.close();
+                }
+            }
+        }
+
+        let status_text = self.current_status().map(ToOwned::to_owned);
+        show_status_bar(
+            ctx,
+            self.tabs.active_doc(),
+            self.font_size,
+            status_text.as_deref(),
+            &mut self.dark_mode,
+        );
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0))
+            .show(ctx, |ui| {
+                let doc = self.tabs.active_doc_mut();
+                let changed =
+                    show_editor_view(ui, doc, &mut self.search, self.font_size, self.dark_mode);
+                if changed && self.search.is_open {
+                    let content = doc.content.clone();
+                    self.search.refresh_matches(&content);
+                }
+            });
+
+        self.update_window_title(ctx);
+    }
+}

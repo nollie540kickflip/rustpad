@@ -1,0 +1,10 @@
+[package]
+name = "rustpad"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight GUI code editor written in Rust with egui"
+
+[dependencies]
+eframe = "0.31"
+egui_extras = { version = "0.31", features = ["syntect"] }
+rfd = "0.15"
