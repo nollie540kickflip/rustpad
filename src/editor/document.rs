@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::editor::rect_selection::RectSelection;
 use crate::editor::table::{Delimiter, TableData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub struct Document {
     pub table_has_header: bool,
     pub table_cache: Option<TableData>,
     pub active_cell: Option<(usize, usize)>,
+    pub rect_selection: Option<RectSelection>,
+    pub rect_dragging: bool,
 }
 
 impl Document {
@@ -39,6 +42,8 @@ impl Document {
             table_has_header: true,
             table_cache: None,
             active_cell: None,
+            rect_selection: None,
+            rect_dragging: false,
         }
     }
 
@@ -65,6 +70,8 @@ impl Document {
             table_has_header: true,
             table_cache: None,
             active_cell: None,
+            rect_selection: None,
+            rect_dragging: false,
         }
     }
 
@@ -152,8 +159,14 @@ impl Document {
     pub fn set_view_mode(&mut self, mode: ViewMode) {
         self.view_mode = mode;
         if mode == ViewMode::Table {
+            self.clear_rect_selection();
             self.ensure_table_cache();
         }
+    }
+
+    pub fn clear_rect_selection(&mut self) {
+        self.rect_selection = None;
+        self.rect_dragging = false;
     }
 
     pub fn toggle_view_mode(&mut self) {

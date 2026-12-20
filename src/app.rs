@@ -318,6 +318,7 @@ impl eframe::App for EditorApp {
             match tab_action {
                 TabAction::Select(idx) => {
                     if idx < self.tabs.tabs.len() {
+                        self.tabs.active_doc_mut().rect_dragging = false;
                         self.tabs.active = idx;
                         self.refresh_search_if_open();
                     }
@@ -349,6 +350,7 @@ impl eframe::App for EditorApp {
                     let doc = self.tabs.active_doc_mut();
                     if self.search.replace_current(&mut doc.content) {
                         doc.invalidate_table_cache();
+                        doc.clear_rect_selection();
                         self.set_status("1 件置換しました");
                     }
                 }
@@ -357,6 +359,7 @@ impl eframe::App for EditorApp {
                     let count = self.search.replace_all(&mut doc.content);
                     if count > 0 {
                         doc.invalidate_table_cache();
+                        doc.clear_rect_selection();
                     }
                     self.set_status(format!("{} 件すべて置換しました", count));
                 }

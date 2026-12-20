@@ -104,6 +104,18 @@ pub fn show_status_bar(
                         );
                         ui.separator();
                         ui.label(egui::RichText::new(format!("行 {}, 列 {}", line, col)).small());
+                        if let Some(rect) = doc.rect_selection {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "矩形: {} 行 × {} 列",
+                                    rect.line_count(),
+                                    rect.col_width()
+                                ))
+                                .small()
+                                .strong(),
+                            );
+                        }
                     }
                 }
             });
