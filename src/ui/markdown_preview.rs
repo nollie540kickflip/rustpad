@@ -4,6 +4,7 @@ use egui_extras::syntax_highlighting::{self, CodeTheme};
 
 use crate::editor::document::Document;
 use crate::editor::markdown::{Inline, MarkdownBlock, TableAlign};
+use crate::ui::mermaid_view::render_mermaid_block;
 
 /// Renders the resizable right-side Markdown live preview panel.
 pub fn show_markdown_preview(
@@ -108,6 +109,10 @@ fn render_blocks(
             }
             MarkdownBlock::CodeBlock { lang, code } => {
                 render_code_block(ui, lang, code, doc_id, idx, font_size, dark_mode);
+                ui.add_space(8.0);
+            }
+            MarkdownBlock::Mermaid { source, diagram } => {
+                render_mermaid_block(ui, source, diagram, doc_id, idx, font_size, dark_mode);
                 ui.add_space(8.0);
             }
             MarkdownBlock::BlockQuote(inner) => {

@@ -1,3 +1,5 @@
+use crate::editor::mermaid::{parse_mermaid, MermaidDiagram};
+
 /// Column alignment parsed from a GFM table separator row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlign {
@@ -27,6 +29,10 @@ pub enum MarkdownBlock {
     CodeBlock {
         lang: String,
         code: String,
+    },
+    Mermaid {
+        source: String,
+        diagram: MermaidDiagram,
     },
     BlockQuote(Vec<MarkdownBlock>),
     List(Vec<ListItem>),
@@ -84,10 +90,16 @@ fn parse_blocks(lines: &[&str]) -> Vec<MarkdownBlock> {
                 code_lines.push(lines[i]);
                 i += 1;
             }
-            blocks.push(MarkdownBlock::CodeBlock {
-                lang,
-                code: code_lines.join("\n"),
-            });
+            let code = code_lines.join("\n");
+            if lang.eq_ignore_ascii_case("mermaid") {
+                let diagram = parse_mermaid(&code);
+                blocks.push(MarkdownBlock::Mermaid {
+                    source: code,
+                    diagram,
+                });
+            } else {
+                blocks.push(MarkdownBlock::CodeBlock { lang, code });
+            }
             continue;
         }
 
@@ -609,5 +621,19 @@ mod tests {
             }
             other => panic!("expected table, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn parse_markdown_should_emit_mermaid_block() {
+        let md = "```mermaid\nflowchart TD\n  A --> B\n```";
+        let blocks = parse_markdown(md);
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(
+            blocks[0],
+            MarkdownBlock::Mermaid {
+                diagram: MermaidDiagram::Flowchart(_),
+                ..
+            }
+        ));
     }
 }
