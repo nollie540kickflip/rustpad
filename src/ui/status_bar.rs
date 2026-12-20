@@ -2,10 +2,13 @@ use eframe::egui;
 
 use crate::editor::document::{Document, ViewMode};
 
+// Explicit `Toggle*` verbs keep status bar actions consistent with `MenuAction`.
+#[expect(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusBarAction {
     ToggleTheme,
     ToggleViewMode,
+    ToggleMarkdownPreview,
 }
 
 pub fn show_status_bar(
@@ -57,6 +60,24 @@ pub fn show_status_bar(
                     .clicked()
                 {
                     action = Some(StatusBarAction::ToggleViewMode);
+                }
+
+                if doc.view_mode == ViewMode::Text
+                    && (doc.language == "md" || doc.markdown_preview)
+                {
+                    ui.separator();
+                    let preview_label = if doc.markdown_preview {
+                        egui::RichText::new("👁 プレビュー ON").small().strong()
+                    } else {
+                        egui::RichText::new("👁 プレビュー").small()
+                    };
+                    if ui
+                        .add(egui::Button::new(preview_label).frame(false))
+                        .on_hover_text("Markdown プレビューを切替 (Ctrl+Shift+M)")
+                        .clicked()
+                    {
+                        action = Some(StatusBarAction::ToggleMarkdownPreview);
+                    }
                 }
 
                 ui.separator();

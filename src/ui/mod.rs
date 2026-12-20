@@ -1,4 +1,5 @@
 pub mod editor_view;
+pub mod markdown_preview;
 pub mod menu_bar;
 pub mod search_bar;
 pub mod status_bar;

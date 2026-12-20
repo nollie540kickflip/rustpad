@@ -34,6 +34,7 @@ macOS では `Ctrl` を `Cmd` に読み替えてください（`egui::Modifiers:
 | `Ctrl+-` | 文字サイズを小さくする（最小 `10px`） |
 | `Ctrl+0` | 文字サイズを既定値（`15px`）にリセット |
 | `Ctrl+Shift+E` | テキスト表示と列表示（テーブル）を切替 |
+| `Ctrl+Shift+M` | 右側 Markdown プレビューの表示／非表示を切替 |
 
 ### 矩形選択（テキスト表示モード）
 
@@ -78,7 +79,7 @@ macOS では `Ctrl` を `Cmd` に読み替えてください（`egui::Modifiers:
 | `.json` | `json` | JSON | テキスト |
 | `.toml` | `toml` | TOML | テキスト |
 | `.yaml`, `.yml` | `yaml` | YAML | テキスト |
-| `.md`, `.markdown` | `md` | Markdown | テキスト |
+| `.md`, `.markdown` | `md` | Markdown | テキスト（**右側プレビュー自動表示**） |
 | `.html`, `.htm` | `html` | HTML | テキスト |
 | `.css` | `css` | CSS | テキスト |
 | `.c`, `.h` | `c` | C | テキスト |

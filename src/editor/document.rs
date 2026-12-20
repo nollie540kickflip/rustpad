@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::editor::markdown::{parse_markdown, MarkdownBlock};
 use crate::editor::rect_selection::RectSelection;
 use crate::editor::table::{Delimiter, TableData};
 
@@ -28,6 +29,8 @@ pub struct Document {
     pub column_selection_anchor: Option<usize>,
     pub rect_selection: Option<RectSelection>,
     pub rect_dragging: bool,
+    pub markdown_preview: bool,
+    pub markdown_cache: Option<Vec<MarkdownBlock>>,
 }
 
 impl Document {
@@ -48,6 +51,8 @@ impl Document {
             column_selection_anchor: None,
             rect_selection: None,
             rect_dragging: false,
+            markdown_preview: false,
+            markdown_cache: None,
         }
     }
 
@@ -62,6 +67,7 @@ impl Document {
             Some(delim) => (ViewMode::Table, delim),
             None => (ViewMode::Text, Delimiter::Comma),
         };
+        let markdown_preview = language == "md";
         Self {
             id,
             path,
@@ -78,6 +84,8 @@ impl Document {
             column_selection_anchor: None,
             rect_selection: None,
             rect_dragging: false,
+            markdown_preview,
+            markdown_cache: None,
         }
     }
 
@@ -159,7 +167,23 @@ impl Document {
     pub fn sync_content_from_table(&mut self) {
         if let Some(table) = &self.table_cache {
             self.content = table.serialize();
+            self.markdown_cache = None;
         }
+    }
+
+    pub fn ensure_markdown_cache(&mut self) -> &[MarkdownBlock] {
+        let content = &self.content;
+        self.markdown_cache
+            .get_or_insert_with(|| parse_markdown(content))
+            .as_slice()
+    }
+
+    pub fn invalidate_markdown_cache(&mut self) {
+        self.markdown_cache = None;
+    }
+
+    pub fn toggle_markdown_preview(&mut self) {
+        self.markdown_preview = !self.markdown_preview;
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
@@ -488,6 +512,24 @@ mod tests {
 
         doc.clamp_column_selection(2);
         assert_eq!(doc.selected_columns, vec![1]);
+    }
+
+    #[test]
+    fn from_parts_should_enable_markdown_preview_for_md_files() {
+        let md_doc = Document::from_parts(
+            1,
+            Some(PathBuf::from("README.md")),
+            "# Hello".to_owned(),
+        );
+        assert!(md_doc.markdown_preview);
+        assert_eq!(md_doc.view_mode, ViewMode::Text);
+
+        let rs_doc = Document::from_parts(
+            2,
+            Some(PathBuf::from("main.rs")),
+            "fn main() {}".to_owned(),
+        );
+        assert!(!rs_doc.markdown_preview);
     }
 
     #[test]

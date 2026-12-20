@@ -18,6 +18,7 @@ pub enum MenuAction {
     ToggleTheme,
     ToggleViewMode,
     ToggleTableHeader,
+    ToggleMarkdownPreview,
 }
 
 pub fn handle_shortcuts(ctx: &egui::Context) -> Option<MenuAction> {
@@ -91,6 +92,12 @@ pub fn handle_shortcuts(ctx: &egui::Context) -> Option<MenuAction> {
         )) {
             return Some(MenuAction::ToggleViewMode);
         }
+        if i.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::M,
+        )) {
+            return Some(MenuAction::ToggleMarkdownPreview);
+        }
         None
     })
 }
@@ -100,6 +107,7 @@ pub fn show_menu_bar(
     dark_mode: bool,
     view_mode: ViewMode,
     table_has_header: bool,
+    markdown_preview: bool,
 ) -> Option<MenuAction> {
     let mut action = None;
 
@@ -184,6 +192,15 @@ pub fn show_menu_bar(
                 };
                 if ui.button(header_label).clicked() {
                     action = Some(MenuAction::ToggleTableHeader);
+                    ui.close_menu();
+                }
+                let md_label = if markdown_preview {
+                    "✓ Markdown プレビュー (Ctrl+Shift+M)"
+                } else {
+                    "   Markdown プレビュー (Ctrl+Shift+M)"
+                };
+                if ui.button(md_label).clicked() {
+                    action = Some(MenuAction::ToggleMarkdownPreview);
                     ui.close_menu();
                 }
             });

@@ -6,6 +6,7 @@ use rfd::FileDialog;
 use crate::editor::document::{TabManager, ViewMode};
 use crate::editor::search::SearchState;
 use crate::ui::editor_view::show_editor_view;
+use crate::ui::markdown_preview::show_markdown_preview;
 use crate::ui::menu_bar::{handle_shortcuts, show_menu_bar, MenuAction};
 use crate::ui::search_bar::{show_search_bar, SearchBarAction};
 use crate::ui::status_bar::{show_status_bar, StatusBarAction};
@@ -209,6 +210,10 @@ impl EditorApp {
                 let doc = self.tabs.active_doc_mut();
                 doc.table_has_header = !doc.table_has_header;
             }
+            MenuAction::ToggleMarkdownPreview => {
+                let doc = self.tabs.active_doc_mut();
+                doc.toggle_markdown_preview();
+            }
         }
     }
 
@@ -306,13 +311,17 @@ impl eframe::App for EditorApp {
             self.handle_menu_action(ctx, action);
         }
 
-        let (active_view_mode, active_has_header) = {
+        let (active_view_mode, active_has_header, active_md_preview) = {
             let doc = self.tabs.active_doc();
-            (doc.view_mode, doc.table_has_header)
+            (doc.view_mode, doc.table_has_header, doc.markdown_preview)
         };
-        if let Some(action) =
-            show_menu_bar(ctx, self.dark_mode, active_view_mode, active_has_header)
-        {
+        if let Some(action) = show_menu_bar(
+            ctx,
+            self.dark_mode,
+            active_view_mode,
+            active_has_header,
+            active_md_preview,
+        ) {
             self.handle_menu_action(ctx, action);
         }
 
@@ -352,6 +361,7 @@ impl eframe::App for EditorApp {
                     let doc = self.tabs.active_doc_mut();
                     if self.search.replace_current(&mut doc.content) {
                         doc.invalidate_table_cache();
+                        doc.invalidate_markdown_cache();
                         doc.clear_rect_selection();
                         doc.clear_column_selection();
                         self.set_status("1 件置換しました");
@@ -362,6 +372,7 @@ impl eframe::App for EditorApp {
                     let count = self.search.replace_all(&mut doc.content);
                     if count > 0 {
                         doc.invalidate_table_cache();
+                        doc.invalidate_markdown_cache();
                         doc.clear_rect_selection();
                         doc.clear_column_selection();
                     }
@@ -388,6 +399,16 @@ impl eframe::App for EditorApp {
                 StatusBarAction::ToggleViewMode => {
                     self.tabs.active_doc_mut().toggle_view_mode();
                 }
+                StatusBarAction::ToggleMarkdownPreview => {
+                    self.tabs.active_doc_mut().toggle_markdown_preview();
+                }
+            }
+        }
+
+        {
+            let doc = self.tabs.active_doc_mut();
+            if doc.view_mode == ViewMode::Text && doc.markdown_preview {
+                show_markdown_preview(ctx, doc, self.font_size, self.dark_mode);
             }
         }
 
@@ -407,6 +428,7 @@ impl eframe::App for EditorApp {
                         );
                         if text_changed {
                             doc.invalidate_table_cache();
+                            doc.invalidate_markdown_cache();
                         }
                         text_changed
                     }
