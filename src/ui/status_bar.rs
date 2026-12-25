@@ -1,15 +1,17 @@
 use eframe::egui;
 
 use crate::editor::document::{Document, ViewMode};
+use crate::editor::encoding::{LineEndingKind, TextEncoding};
 
-// Explicit `Toggle*` verbs keep status bar actions consistent with `MenuAction`.
-#[expect(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusBarAction {
     ToggleTheme,
     ToggleViewMode,
     ToggleMarkdownPreview,
     ToggleWhitespace,
+    SetEncoding(TextEncoding),
+    ReopenWithEncoding(TextEncoding),
+    ConvertLineEnding(LineEndingKind),
 }
 
 pub fn show_status_bar(
@@ -101,7 +103,64 @@ pub fn show_status_bar(
                 }
 
                 ui.separator();
-                ui.label(egui::RichText::new("UTF-8").small());
+                let enc_menu = ui.menu_button(
+                    egui::RichText::new(doc.encoding.label()).small(),
+                    |ui| {
+                        ui.label(egui::RichText::new("文字コードを変換（保存時に適用）").small().strong());
+                        for enc in TextEncoding::ALL {
+                            let label = if doc.encoding == enc {
+                                format!("✓ {}", enc.label())
+                            } else {
+                                format!("   {}", enc.label())
+                            };
+                            if ui.button(label).clicked() {
+                                action = Some(StatusBarAction::SetEncoding(enc));
+                                ui.close_menu();
+                            }
+                        }
+                        if doc.path.is_some() {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("文字コードを指定して開き直す")
+                                    .small()
+                                    .strong(),
+                            );
+                            for enc in TextEncoding::ALL {
+                                if ui.button(enc.label()).clicked() {
+                                    action = Some(StatusBarAction::ReopenWithEncoding(enc));
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+                    },
+                );
+                enc_menu
+                    .response
+                    .on_hover_text("文字コードの変換／指定文字コードで開き直し");
+
+                ui.separator();
+                let eol_text = if doc.line_ending_mixed {
+                    format!("{} (混在)", doc.line_ending.label())
+                } else {
+                    doc.line_ending.label().to_owned()
+                };
+                let eol_menu = ui.menu_button(egui::RichText::new(eol_text).small(), |ui| {
+                    ui.label(egui::RichText::new("改行コードを変換").small().strong());
+                    let editable = doc.view_mode != ViewMode::LargeFile;
+                    for eol in LineEndingKind::ALL {
+                        let is_current = !doc.line_ending_mixed && doc.line_ending == eol;
+                        let label = if is_current {
+                            format!("✓ {}", eol.menu_label())
+                        } else {
+                            format!("   {}", eol.menu_label())
+                        };
+                        if ui.add_enabled(editable, egui::Button::new(label)).clicked() {
+                            action = Some(StatusBarAction::ConvertLineEnding(eol));
+                            ui.close_menu();
+                        }
+                    }
+                });
+                eol_menu.response.on_hover_text("改行コードを変換 (LF / CRLF / CR)");
 
                 ui.separator();
                 let lang_text = if doc.view_mode == ViewMode::Table {

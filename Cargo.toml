@@ -7,4 +7,5 @@ description = "Lightweight GUI code editor written in Rust with egui"
 [dependencies]
 eframe = "0.31"
 egui_extras = { version = "0.31", features = ["syntect"] }
+encoding_rs = "0.8"
 rfd = "0.15"

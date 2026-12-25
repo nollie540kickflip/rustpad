@@ -1,4 +1,5 @@
 pub mod document;
+pub mod encoding;
 pub mod highlight;
 pub mod large_file;
 pub mod markdown;

@@ -1,6 +1,7 @@
 use eframe::egui;
 
 use crate::editor::document::ViewMode;
+use crate::editor::encoding::{LineEndingKind, TextEncoding};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
@@ -10,12 +11,15 @@ pub enum MenuAction {
     SaveAs,
     ExportCsvToTsv,
     ExportTsvToCsv,
+    SetEncoding(TextEncoding),
+    ReopenWithEncoding(TextEncoding),
     CloseActiveTab,
     Quit,
     Find,
     Replace,
     ConvertCsvToTsv,
     ConvertTsvToCsv,
+    ConvertLineEnding(LineEndingKind),
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -24,6 +28,19 @@ pub enum MenuAction {
     ToggleTableHeader,
     ToggleMarkdownPreview,
     ToggleWhitespace,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MenuBarState {
+    pub dark_mode: bool,
+    pub view_mode: ViewMode,
+    pub table_has_header: bool,
+    pub markdown_preview: bool,
+    pub show_whitespace: bool,
+    pub encoding: TextEncoding,
+    pub line_ending: LineEndingKind,
+    pub line_ending_mixed: bool,
+    pub has_file_path: bool,
 }
 
 pub fn handle_shortcuts(ctx: &egui::Context) -> Option<MenuAction> {
@@ -113,14 +130,7 @@ pub fn handle_shortcuts(ctx: &egui::Context) -> Option<MenuAction> {
     })
 }
 
-pub fn show_menu_bar(
-    ctx: &egui::Context,
-    dark_mode: bool,
-    view_mode: ViewMode,
-    table_has_header: bool,
-    markdown_preview: bool,
-    show_whitespace: bool,
-) -> Option<MenuAction> {
+pub fn show_menu_bar(ctx: &egui::Context, state: MenuBarState) -> Option<MenuAction> {
     let mut action = None;
 
     egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
@@ -153,6 +163,30 @@ pub fn show_menu_bar(
                     ui.close_menu();
                 }
                 ui.separator();
+                ui.menu_button("文字コードを変換（保存時に適用）", |ui| {
+                    for enc in TextEncoding::ALL {
+                        let label = if state.encoding == enc {
+                            format!("✓ {}", enc.label())
+                        } else {
+                            format!("   {}", enc.label())
+                        };
+                        if ui.button(label).clicked() {
+                            action = Some(MenuAction::SetEncoding(enc));
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.add_enabled_ui(state.has_file_path, |ui| {
+                    ui.menu_button("文字コードを指定して開き直す", |ui| {
+                        for enc in TextEncoding::ALL {
+                            if ui.button(enc.label()).clicked() {
+                                action = Some(MenuAction::ReopenWithEncoding(enc));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+                ui.separator();
                 if ui.button("タブを閉じる (Ctrl+W)").clicked() {
                     action = Some(MenuAction::CloseActiveTab);
                     ui.close_menu();
@@ -173,7 +207,7 @@ pub fn show_menu_bar(
                     ui.close_menu();
                 }
                 ui.separator();
-                let editable = view_mode != ViewMode::LargeFile;
+                let editable = state.view_mode != ViewMode::LargeFile;
                 if ui
                     .add_enabled(editable, egui::Button::new("CSV → TSV に変換（現在のタブ）"))
                     .clicked()
@@ -188,6 +222,23 @@ pub fn show_menu_bar(
                     action = Some(MenuAction::ConvertTsvToCsv);
                     ui.close_menu();
                 }
+                ui.separator();
+                ui.add_enabled_ui(editable, |ui| {
+                    ui.menu_button("改行コードを変換", |ui| {
+                        for eol in LineEndingKind::ALL {
+                            let is_current = !state.line_ending_mixed && state.line_ending == eol;
+                            let label = if is_current {
+                                format!("✓ {}", eol.menu_label())
+                            } else {
+                                format!("   {}", eol.menu_label())
+                            };
+                            if ui.button(label).clicked() {
+                                action = Some(MenuAction::ConvertLineEnding(eol));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
             });
 
             ui.menu_button("表示", |ui| {
@@ -204,7 +255,7 @@ pub fn show_menu_bar(
                     ui.close_menu();
                 }
                 ui.separator();
-                let theme_label = if dark_mode {
+                let theme_label = if state.dark_mode {
                     "ライトテーマへ切替"
                 } else {
                     "ダークテーマへ切替"
@@ -214,7 +265,7 @@ pub fn show_menu_bar(
                     ui.close_menu();
                 }
                 ui.separator();
-                let view_label = match view_mode {
+                let view_label = match state.view_mode {
                     ViewMode::Text => "列表示（テーブル）へ切替 (Ctrl+Shift+E)",
                     ViewMode::Table | ViewMode::LargeFile => "テキスト表示へ切替 (Ctrl+Shift+E)",
                 };
@@ -222,7 +273,7 @@ pub fn show_menu_bar(
                     action = Some(MenuAction::ToggleViewMode);
                     ui.close_menu();
                 }
-                let header_label = if table_has_header {
+                let header_label = if state.table_has_header {
                     "✓ 1行目をヘッダーとして扱う"
                 } else {
                     "   1行目をヘッダーとして扱う"
@@ -231,7 +282,7 @@ pub fn show_menu_bar(
                     action = Some(MenuAction::ToggleTableHeader);
                     ui.close_menu();
                 }
-                let md_label = if markdown_preview {
+                let md_label = if state.markdown_preview {
                     "✓ Markdown プレビュー (Ctrl+Shift+M)"
                 } else {
                     "   Markdown プレビュー (Ctrl+Shift+M)"
@@ -240,7 +291,7 @@ pub fn show_menu_bar(
                     action = Some(MenuAction::ToggleMarkdownPreview);
                     ui.close_menu();
                 }
-                let ws_label = if show_whitespace {
+                let ws_label = if state.show_whitespace {
                     "✓ 特殊文字を表示 (Ctrl+Shift+W)"
                 } else {
                     "   特殊文字を表示 (Ctrl+Shift+W)"

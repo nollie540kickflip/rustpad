@@ -2,6 +2,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::editor::encoding::{
+    convert_line_endings, decode_bytes, detect_encoding, detect_line_ending, encode_text,
+    LineEndingKind, TextEncoding,
+};
 use crate::editor::large_file::{is_large_content, LineIndex, LogFilterState};
 use crate::editor::markdown::{parse_markdown, MarkdownBlock};
 use crate::editor::rect_selection::RectSelection;
@@ -15,12 +19,22 @@ pub enum ViewMode {
 }
 
 #[derive(Debug, Clone)]
+pub struct SaveOutcome {
+    pub path: PathBuf,
+    pub had_unmappable: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Document {
     pub id: u64,
     pub path: Option<PathBuf>,
     pub content: String,
     pub saved_content: String,
     saved_content_synced: bool,
+    pub encoding: TextEncoding,
+    saved_encoding: TextEncoding,
+    pub line_ending: LineEndingKind,
+    pub line_ending_mixed: bool,
     cached_line_count: usize,
     pub language: String,
     pub cursor_char_index: usize,
@@ -50,6 +64,10 @@ impl Document {
             content: String::new(),
             saved_content: String::new(),
             saved_content_synced: true,
+            encoding: TextEncoding::Utf8,
+            saved_encoding: TextEncoding::Utf8,
+            line_ending: LineEndingKind::Lf,
+            line_ending_mixed: false,
             cached_line_count: 1,
             language: "txt".to_owned(),
             cursor_char_index: 0,
@@ -73,13 +91,31 @@ impl Document {
     }
 
     pub fn from_file(id: u64, path: PathBuf) -> io::Result<Self> {
-        let content = fs::read_to_string(&path)?;
-        Ok(Self::from_parts(id, Some(path), content))
+        let bytes = fs::read(&path)?;
+        let encoding = detect_encoding(&bytes);
+        let (content, _) = decode_bytes(&bytes, encoding);
+        Ok(Self::from_parts_with_encoding(
+            id,
+            Some(path),
+            content,
+            encoding,
+        ))
     }
 
+    #[cfg(test)]
     pub fn from_parts(id: u64, path: Option<PathBuf>, content: String) -> Self {
+        Self::from_parts_with_encoding(id, path, content, TextEncoding::Utf8)
+    }
+
+    pub fn from_parts_with_encoding(
+        id: u64,
+        path: Option<PathBuf>,
+        content: String,
+        encoding: TextEncoding,
+    ) -> Self {
         let language = detect_language(path.as_deref());
         let is_large = is_large_content(&content);
+        let (line_ending, line_ending_mixed) = detect_line_ending(&content);
 
         let (
             view_mode,
@@ -124,6 +160,10 @@ impl Document {
             path,
             saved_content,
             saved_content_synced,
+            encoding,
+            saved_encoding: encoding,
+            line_ending,
+            line_ending_mixed,
             cached_line_count,
             content,
             language,
@@ -157,6 +197,9 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
+        if self.encoding != self.saved_encoding {
+            return true;
+        }
         if !self.saved_content_synced {
             return false;
         }
@@ -164,11 +207,15 @@ impl Document {
     }
 
     pub fn is_empty_untitled(&self) -> bool {
-        self.path.is_none() && self.content.is_empty() && self.saved_content.is_empty()
+        self.path.is_none()
+            && self.content.is_empty()
+            && self.saved_content.is_empty()
+            && self.encoding == self.saved_encoding
     }
 
-    pub fn save_to_path(&mut self, path: PathBuf) -> io::Result<()> {
-        fs::write(&path, &self.content)?;
+    pub fn save_to_path(&mut self, path: PathBuf) -> io::Result<SaveOutcome> {
+        let (bytes, had_unmappable) = encode_text(&self.content, self.encoding);
+        fs::write(&path, &bytes)?;
         self.language = detect_language(Some(&path));
         if let Some(delim) = Delimiter::from_language(&self.language) {
             if self.table_delimiter != delim {
@@ -176,23 +223,79 @@ impl Document {
                 self.table_cache = None;
             }
         }
-        self.path = Some(path);
+        self.path = Some(path.clone());
+        self.saved_encoding = self.encoding;
         if self.saved_content_synced {
             self.saved_content = self.content.clone();
         }
-        Ok(())
+        Ok(SaveOutcome {
+            path,
+            had_unmappable,
+        })
     }
 
-    pub fn save(&mut self) -> io::Result<Option<PathBuf>> {
+    pub fn save(&mut self) -> io::Result<Option<SaveOutcome>> {
         if let Some(path) = self.path.clone() {
-            fs::write(&path, &self.content)?;
+            let (bytes, had_unmappable) = encode_text(&self.content, self.encoding);
+            fs::write(&path, &bytes)?;
+            self.saved_encoding = self.encoding;
             if self.saved_content_synced {
                 self.saved_content = self.content.clone();
             }
-            Ok(Some(path))
+            Ok(Some(SaveOutcome {
+                path,
+                had_unmappable,
+            }))
         } else {
             Ok(None)
         }
+    }
+
+    /// Changes the target encoding used on next save, marking the document dirty if changed.
+    pub fn set_encoding(&mut self, encoding: TextEncoding) -> bool {
+        if self.encoding == encoding {
+            return false;
+        }
+        self.encoding = encoding;
+        true
+    }
+
+    /// Reloads the file from disk using `encoding`.
+    /// Returns `Ok(Some(had_decode_errors))` if reloaded, or `Ok(None)` if no file path is set.
+    pub fn reopen_with_encoding(&mut self, encoding: TextEncoding) -> io::Result<Option<bool>> {
+        let Some(path) = self.path.clone() else {
+            return Ok(None);
+        };
+        let bytes = fs::read(&path)?;
+        let (content, had_errors) = decode_bytes(&bytes, encoding);
+        let reloaded = Self::from_parts_with_encoding(self.id, Some(path), content, encoding);
+        *self = reloaded;
+        Ok(Some(had_errors))
+    }
+
+    /// Converts all line endings in the document to `target`.
+    /// Returns `false` if in read-only large-file mode or already uniformly `target`.
+    pub fn convert_line_ending(&mut self, target: LineEndingKind) -> bool {
+        if self.view_mode == ViewMode::LargeFile {
+            return false;
+        }
+        if !self.line_ending_mixed && self.line_ending == target {
+            return false;
+        }
+        if !self.saved_content_synced {
+            self.saved_content = self.content.clone();
+            self.saved_content_synced = true;
+        }
+        self.content = convert_line_endings(&self.content, target);
+        self.line_ending = target;
+        self.line_ending_mixed = false;
+        self.table_cache = None;
+        self.markdown_cache = None;
+        self.line_index_cache = None;
+        self.cached_line_count = count_lines(&self.content);
+        self.clear_rect_selection();
+        self.active_cell = None;
+        true
     }
 
     pub fn language_label(&self) -> &'static str {
@@ -246,6 +349,9 @@ impl Document {
         self.markdown_cache = None;
         self.line_index_cache = None;
         self.cached_line_count = count_lines(&self.content);
+        let (le, mixed) = detect_line_ending(&self.content);
+        self.line_ending = le;
+        self.line_ending_mixed = mixed;
     }
 
     pub fn ensure_line_index(&mut self) -> &LineIndex {
@@ -821,5 +927,67 @@ mod tests {
         // Changing delimiter clears active column filters
         doc.set_table_delimiter(Delimiter::Tab);
         assert!(!doc.table_filter.has_active_filters());
+    }
+
+    #[test]
+    fn set_encoding_and_convert_line_ending_should_update_state_and_dirty_flag() {
+        let mut doc = Document::from_parts(
+            1,
+            Some(PathBuf::from("memo.txt")),
+            "line1\nline2\n".to_owned(),
+        );
+        assert_eq!(doc.encoding, TextEncoding::Utf8);
+        assert_eq!(doc.line_ending, LineEndingKind::Lf);
+        assert!(!doc.line_ending_mixed);
+        assert!(!doc.is_dirty());
+
+        assert!(doc.set_encoding(TextEncoding::ShiftJis));
+        assert!(doc.is_dirty());
+        assert!(doc.set_encoding(TextEncoding::Utf8));
+        assert!(!doc.is_dirty());
+
+        assert!(doc.convert_line_ending(LineEndingKind::CrLf));
+        assert_eq!(doc.content, "line1\r\nline2\r\n");
+        assert_eq!(doc.line_ending, LineEndingKind::CrLf);
+        assert!(!doc.line_ending_mixed);
+        assert!(doc.is_dirty());
+
+        // Same line ending is a no-op
+        assert!(!doc.convert_line_ending(LineEndingKind::CrLf));
+    }
+
+    #[test]
+    fn save_and_reopen_with_encoding_should_round_trip_shift_jis_file() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "rustpad_encoding_test_{}.txt",
+            std::process::id()
+        ));
+        let mut doc = Document::new_untitled(1);
+        doc.content = "日本語テスト\r\n2行目".to_owned();
+        doc.set_encoding(TextEncoding::ShiftJis);
+
+        let outcome = doc.save_to_path(tmp_path.clone()).expect("save shift_jis");
+        assert!(!outcome.had_unmappable);
+        assert!(!doc.is_dirty());
+
+        let loaded = Document::from_file(2, tmp_path.clone()).expect("load shift_jis");
+        assert_eq!(loaded.encoding, TextEncoding::ShiftJis);
+        assert_eq!(loaded.content, "日本語テスト\r\n2行目");
+        assert_eq!(loaded.line_ending, LineEndingKind::CrLf);
+
+        // Reopen with UTF-8 succeeds (with decode errors) and then back with Shift_JIS restores cleanly
+        let mut reopened = loaded;
+        let had_err_utf8 = reopened
+            .reopen_with_encoding(TextEncoding::Utf8)
+            .expect("reopen utf8");
+        assert_eq!(had_err_utf8, Some(true));
+
+        let had_err_sjis = reopened
+            .reopen_with_encoding(TextEncoding::ShiftJis)
+            .expect("reopen sjis");
+        assert_eq!(had_err_sjis, Some(false));
+        assert_eq!(reopened.content, "日本語テスト\r\n2行目");
+
+        let _ = fs::remove_file(&tmp_path);
     }
 }

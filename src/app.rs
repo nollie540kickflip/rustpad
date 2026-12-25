@@ -5,12 +5,13 @@ use eframe::egui;
 use rfd::FileDialog;
 
 use crate::editor::document::{suggested_export_file_name, TabManager, ViewMode};
+use crate::editor::encoding::{encode_text, LineEndingKind, TextEncoding};
 use crate::editor::search::SearchState;
 use crate::editor::table::Delimiter;
 use crate::ui::editor_view::show_editor_view;
 use crate::ui::large_file_view::show_large_file_view;
 use crate::ui::markdown_preview::show_markdown_preview;
-use crate::ui::menu_bar::{handle_shortcuts, show_menu_bar, MenuAction};
+use crate::ui::menu_bar::{handle_shortcuts, show_menu_bar, MenuAction, MenuBarState};
 use crate::ui::search_bar::{show_search_bar, SearchBarAction};
 use crate::ui::status_bar::{show_status_bar, StatusBarAction};
 use crate::ui::tab_bar::{
@@ -112,9 +113,22 @@ impl EditorApp {
         if index >= self.tabs.tabs.len() {
             return false;
         }
+        let encoding = self.tabs.tabs[index].encoding;
         match self.tabs.tabs[index].save() {
-            Ok(Some(path)) => {
-                self.set_status(format!("保存しました: {}", path.display()));
+            Ok(Some(outcome)) => {
+                if outcome.had_unmappable {
+                    self.set_status(format!(
+                        "保存しました（警告: {} で表現できない文字が置換されました）: {}",
+                        encoding.label(),
+                        outcome.path.display()
+                    ));
+                } else {
+                    self.set_status(format!(
+                        "保存しました ({}): {}",
+                        encoding.label(),
+                        outcome.path.display()
+                    ));
+                }
                 true
             }
             Ok(None) => self.save_tab_as(index),
@@ -130,10 +144,23 @@ impl EditorApp {
             return false;
         }
         let suggested = self.tabs.tabs[index].display_name();
+        let encoding = self.tabs.tabs[index].encoding;
         if let Some(path) = FileDialog::new().set_file_name(&suggested).save_file() {
-            match self.tabs.tabs[index].save_to_path(path.clone()) {
-                Ok(()) => {
-                    self.set_status(format!("保存しました: {}", path.display()));
+            match self.tabs.tabs[index].save_to_path(path) {
+                Ok(outcome) => {
+                    if outcome.had_unmappable {
+                        self.set_status(format!(
+                            "保存しました（警告: {} で表現できない文字が置換されました）: {}",
+                            encoding.label(),
+                            outcome.path.display()
+                        ));
+                    } else {
+                        self.set_status(format!(
+                            "保存しました ({}): {}",
+                            encoding.label(),
+                            outcome.path.display()
+                        ));
+                    }
                     true
                 }
                 Err(err) => {
@@ -143,6 +170,55 @@ impl EditorApp {
             }
         } else {
             false
+        }
+    }
+
+    fn set_active_encoding(&mut self, encoding: TextEncoding) {
+        if self.tabs.active_doc_mut().set_encoding(encoding) {
+            self.set_status(format!(
+                "文字コードを {} に変更しました（保存時に変換されます）",
+                encoding.label()
+            ));
+        }
+    }
+
+    fn reopen_active_with_encoding(&mut self, encoding: TextEncoding) {
+        if self.tabs.active_doc().is_dirty() {
+            self.set_status(
+                "未保存の変更があるため開き直せません（保存または破棄してから実行してください）",
+            );
+            return;
+        }
+        match self.tabs.active_doc_mut().reopen_with_encoding(encoding) {
+            Ok(Some(true)) => {
+                self.refresh_search_if_open();
+                self.set_status(format!(
+                    "{} で開き直しました（一部デコードできない文字がありました）",
+                    encoding.label()
+                ));
+            }
+            Ok(Some(false)) => {
+                self.refresh_search_if_open();
+                self.set_status(format!("{} で開き直しました", encoding.label()));
+            }
+            Ok(None) => {
+                self.set_status("ファイルが保存されていないため開き直せません");
+            }
+            Err(err) => {
+                self.set_status(format!("開き直しエラー: {}", err));
+            }
+        }
+    }
+
+    fn convert_active_line_ending(&mut self, target: LineEndingKind) {
+        let doc = self.tabs.active_doc_mut();
+        if doc.view_mode == ViewMode::LargeFile {
+            self.set_status("大規模ファイル高速モードは編集できません");
+            return;
+        }
+        if doc.convert_line_ending(target) {
+            self.refresh_search_if_open();
+            self.set_status(format!("改行コードを {} に変換しました", target.label()));
         }
     }
 
@@ -181,14 +257,27 @@ impl EditorApp {
         }
 
         if let Some(path) = dialog.save_file() {
-            let converted = self.tabs.tabs[index].export_converted_text(from, to);
-            match fs::write(&path, converted) {
+            let doc = &self.tabs.tabs[index];
+            let encoding = doc.encoding;
+            let converted = doc.export_converted_text(from, to);
+            let (bytes, had_unmappable) = encode_text(&converted, encoding);
+            match fs::write(&path, bytes) {
                 Ok(()) => {
-                    self.set_status(format!(
-                        "{} に変換して保存しました: {}",
-                        to.format_name(),
-                        path.display()
-                    ));
+                    if had_unmappable {
+                        self.set_status(format!(
+                            "{} に変換して保存しました（警告: {} で表現できない文字が置換されました）: {}",
+                            to.format_name(),
+                            encoding.label(),
+                            path.display()
+                        ));
+                    } else {
+                        self.set_status(format!(
+                            "{} に変換して保存しました ({}): {}",
+                            to.format_name(),
+                            encoding.label(),
+                            path.display()
+                        ));
+                    }
                 }
                 Err(err) => {
                     self.set_status(format!("変換保存エラー: {}", err));
@@ -232,6 +321,12 @@ impl EditorApp {
                 let idx = self.tabs.active;
                 self.export_tab_as_delimiter(idx, Delimiter::Tab, Delimiter::Comma);
             }
+            MenuAction::SetEncoding(encoding) => {
+                self.set_active_encoding(encoding);
+            }
+            MenuAction::ReopenWithEncoding(encoding) => {
+                self.reopen_active_with_encoding(encoding);
+            }
             MenuAction::CloseActiveTab => {
                 let idx = self.tabs.active;
                 self.request_close_tab(idx);
@@ -260,6 +355,9 @@ impl EditorApp {
             }
             MenuAction::ConvertTsvToCsv => {
                 self.convert_active_tab(Delimiter::Tab, Delimiter::Comma);
+            }
+            MenuAction::ConvertLineEnding(target) => {
+                self.convert_active_line_ending(target);
             }
             MenuAction::ZoomIn => {
                 self.font_size = (self.font_size + 1.0).min(MAX_FONT_SIZE);
@@ -384,18 +482,21 @@ impl eframe::App for EditorApp {
             self.handle_menu_action(ctx, action);
         }
 
-        let (active_view_mode, active_has_header, active_md_preview) = {
+        let menu_state = {
             let doc = self.tabs.active_doc();
-            (doc.view_mode, doc.table_has_header, doc.markdown_preview)
+            MenuBarState {
+                dark_mode: self.dark_mode,
+                view_mode: doc.view_mode,
+                table_has_header: doc.table_has_header,
+                markdown_preview: doc.markdown_preview,
+                show_whitespace: self.show_whitespace,
+                encoding: doc.encoding,
+                line_ending: doc.line_ending,
+                line_ending_mixed: doc.line_ending_mixed,
+                has_file_path: doc.path.is_some(),
+            }
         };
-        if let Some(action) = show_menu_bar(
-            ctx,
-            self.dark_mode,
-            active_view_mode,
-            active_has_header,
-            active_md_preview,
-            self.show_whitespace,
-        ) {
+        if let Some(action) = show_menu_bar(ctx, menu_state) {
             self.handle_menu_action(ctx, action);
         }
 
@@ -483,6 +584,15 @@ impl eframe::App for EditorApp {
                 }
                 StatusBarAction::ToggleWhitespace => {
                     self.show_whitespace = !self.show_whitespace;
+                }
+                StatusBarAction::SetEncoding(encoding) => {
+                    self.set_active_encoding(encoding);
+                }
+                StatusBarAction::ReopenWithEncoding(encoding) => {
+                    self.reopen_active_with_encoding(encoding);
+                }
+                StatusBarAction::ConvertLineEnding(target) => {
+                    self.convert_active_line_ending(target);
                 }
             }
         }
