@@ -66,6 +66,144 @@ impl LineEnding {
     }
 }
 
+/// Matching mode for a single column filter in table view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnFilterMode {
+    #[default]
+    Contains,
+    Equals,
+    NotContains,
+    IsEmpty,
+    IsNotEmpty,
+}
+
+impl ColumnFilterMode {
+    pub const ALL: [Self; 5] = [
+        Self::Contains,
+        Self::Equals,
+        Self::NotContains,
+        Self::IsEmpty,
+        Self::IsNotEmpty,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Contains => "含",
+            Self::Equals => "=",
+            Self::NotContains => "除",
+            Self::IsEmpty => "空",
+            Self::IsNotEmpty => "有",
+        }
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::Contains => "含む（部分一致）",
+            Self::Equals => "完全一致",
+            Self::NotContains => "含まない",
+            Self::IsEmpty => "空セル",
+            Self::IsNotEmpty => "非空セル",
+        }
+    }
+
+    pub fn needs_query(self) -> bool {
+        !matches!(self, Self::IsEmpty | Self::IsNotEmpty)
+    }
+}
+
+/// Filter condition applied to a single column.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ColumnFilter {
+    pub query: String,
+    pub mode: ColumnFilterMode,
+}
+
+impl ColumnFilter {
+    pub fn is_active(&self) -> bool {
+        !self.mode.needs_query() || !self.query.is_empty()
+    }
+
+    pub fn matches(&self, cell: &str, case_sensitive: bool) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        match self.mode {
+            ColumnFilterMode::IsEmpty => cell.is_empty(),
+            ColumnFilterMode::IsNotEmpty => !cell.is_empty(),
+            ColumnFilterMode::Contains => {
+                if case_sensitive {
+                    cell.contains(&self.query)
+                } else {
+                    cell.to_lowercase().contains(&self.query.to_lowercase())
+                }
+            }
+            ColumnFilterMode::Equals => {
+                if case_sensitive {
+                    cell == self.query
+                } else {
+                    cell.to_lowercase() == self.query.to_lowercase()
+                }
+            }
+            ColumnFilterMode::NotContains => {
+                if case_sensitive {
+                    !cell.contains(&self.query)
+                } else {
+                    !cell.to_lowercase().contains(&self.query.to_lowercase())
+                }
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.mode = ColumnFilterMode::Contains;
+    }
+}
+
+/// Per-document column filter state (AND-combined across active columns).
+#[derive(Debug, Clone, Default)]
+pub struct TableFilterState {
+    pub visible: bool,
+    pub case_sensitive: bool,
+    pub columns: Vec<ColumnFilter>,
+}
+
+impl TableFilterState {
+    pub fn ensure_len(&mut self, col_count: usize) {
+        self.columns.resize_with(col_count, ColumnFilter::default);
+    }
+
+    pub fn has_active_filters(&self) -> bool {
+        self.columns.iter().any(ColumnFilter::is_active)
+    }
+
+    pub fn active_filter_count(&self) -> usize {
+        self.columns.iter().filter(|f| f.is_active()).count()
+    }
+
+    pub fn clear_all(&mut self) {
+        for filter in &mut self.columns {
+            filter.clear();
+        }
+    }
+
+    pub fn remove_columns(&mut self, cols: &[usize]) {
+        let valid = normalize_column_indices(cols, self.columns.len());
+        for &col_idx in valid.iter().rev() {
+            self.columns.remove(col_idx);
+        }
+    }
+
+    pub fn insert_columns(&mut self, insert_at: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let pos = insert_at.min(self.columns.len());
+        self.columns
+            .splice(pos..pos, (0..count).map(|_| ColumnFilter::default()));
+    }
+}
+
 /// Parsed representation of a CSV or TSV document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableData {
@@ -276,6 +414,35 @@ impl TableData {
 
     pub fn recompute_column_count(&mut self) {
         self.column_count = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+    }
+
+    /// Returns the 0-based row indices from `start_row..self.rows.len()` that satisfy
+    /// all active column filters in `filter` (AND-combined).
+    pub fn filtered_row_indices(
+        &self,
+        start_row: usize,
+        filter: &TableFilterState,
+    ) -> Vec<usize> {
+        let active_filters: Vec<(usize, &ColumnFilter)> = filter
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.is_active())
+            .collect();
+
+        if active_filters.is_empty() {
+            return (start_row..self.rows.len()).collect();
+        }
+
+        (start_row..self.rows.len())
+            .filter(|&row_idx| {
+                active_filters
+                    .iter()
+                    .all(|&(col_idx, col_filter)| {
+                        col_filter.matches(self.cell(row_idx, col_idx), filter.case_sensitive)
+                    })
+            })
+            .collect()
     }
 
     /// Returns whether the cell at `(row, col)` matches `query`.
@@ -658,5 +825,97 @@ mod tests {
     fn convert_text_should_handle_empty_input() {
         assert_eq!(convert_text("", Delimiter::Comma, Delimiter::Tab), "");
         assert_eq!(convert_text("", Delimiter::Tab, Delimiter::Comma), "");
+    }
+
+    #[test]
+    fn column_filter_should_match_all_modes_and_case_sensitivity() {
+        let contains = ColumnFilter {
+            query: "rust".to_owned(),
+            mode: ColumnFilterMode::Contains,
+        };
+        assert!(contains.matches("Rustpad", false));
+        assert!(!contains.matches("Rustpad", true));
+
+        let equals = ColumnFilter {
+            query: "東京".to_owned(),
+            mode: ColumnFilterMode::Equals,
+        };
+        assert!(equals.matches("東京", false));
+        assert!(!equals.matches("東京都", false));
+
+        let not_contains = ColumnFilter {
+            query: "err".to_owned(),
+            mode: ColumnFilterMode::NotContains,
+        };
+        assert!(not_contains.matches("INFO ok", false));
+        assert!(!not_contains.matches("ERROR fail", false));
+        assert!(not_contains.matches("ERROR fail", true));
+
+        let is_empty = ColumnFilter {
+            query: String::new(),
+            mode: ColumnFilterMode::IsEmpty,
+        };
+        assert!(is_empty.is_active());
+        assert!(is_empty.matches("", false));
+        assert!(!is_empty.matches("x", false));
+
+        let is_not_empty = ColumnFilter {
+            query: String::new(),
+            mode: ColumnFilterMode::IsNotEmpty,
+        };
+        assert!(is_not_empty.is_active());
+        assert!(is_not_empty.matches("x", false));
+        assert!(!is_not_empty.matches("", false));
+    }
+
+    #[test]
+    fn filtered_row_indices_should_combine_multiple_columns_with_and_and_handle_ragged_rows() {
+        let table = TableData::parse(
+            "name,dept,status\nAlice,Sales,Open\nBob,Eng,Open\nCarol,Sales,Closed\nDave,Sales",
+            Delimiter::Comma,
+        );
+        let mut filter = TableFilterState::default();
+        filter.ensure_len(3);
+        filter.columns[1] = ColumnFilter {
+            query: "sales".to_owned(),
+            mode: ColumnFilterMode::Equals,
+        };
+        filter.columns[2] = ColumnFilter {
+            query: String::new(),
+            mode: ColumnFilterMode::IsEmpty,
+        };
+
+        // Row 4 ("Dave,Sales") has missing 3rd column -> treated as empty string
+        assert_eq!(table.filtered_row_indices(1, &filter), vec![4]);
+
+        filter.columns[2] = ColumnFilter {
+            query: "open".to_owned(),
+            mode: ColumnFilterMode::Contains,
+        };
+        assert_eq!(table.filtered_row_indices(1, &filter), vec![1]);
+
+        // Without header skip, row 0 is also evaluated (doesn't match dept == "sales")
+        assert_eq!(table.filtered_row_indices(0, &filter), vec![1]);
+    }
+
+    #[test]
+    fn table_filter_state_should_keep_alignment_on_column_remove_and_insert() {
+        let mut filter = TableFilterState::default();
+        filter.ensure_len(3);
+        filter.columns[0].query = "a".to_owned();
+        filter.columns[1].query = "b".to_owned();
+        filter.columns[2].query = "c".to_owned();
+
+        filter.remove_columns(&[1]);
+        assert_eq!(filter.columns.len(), 2);
+        assert_eq!(filter.columns[0].query, "a");
+        assert_eq!(filter.columns[1].query, "c");
+
+        filter.insert_columns(1, 2);
+        assert_eq!(filter.columns.len(), 4);
+        assert_eq!(filter.columns[0].query, "a");
+        assert_eq!(filter.columns[1].query, "");
+        assert_eq!(filter.columns[2].query, "");
+        assert_eq!(filter.columns[3].query, "c");
     }
 }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::editor::large_file::{is_large_content, LineIndex, LogFilterState};
 use crate::editor::markdown::{parse_markdown, MarkdownBlock};
 use crate::editor::rect_selection::RectSelection;
-use crate::editor::table::{convert_text, Delimiter, TableData};
+use crate::editor::table::{convert_text, Delimiter, TableData, TableFilterState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -28,6 +28,7 @@ pub struct Document {
     pub table_delimiter: Delimiter,
     pub table_has_header: bool,
     pub table_cache: Option<TableData>,
+    pub table_filter: TableFilterState,
     pub active_cell: Option<(usize, usize)>,
     pub selected_columns: Vec<usize>,
     pub column_selection_anchor: Option<usize>,
@@ -56,6 +57,7 @@ impl Document {
             table_delimiter: Delimiter::Comma,
             table_has_header: true,
             table_cache: None,
+            table_filter: TableFilterState::default(),
             active_cell: None,
             selected_columns: Vec::new(),
             column_selection_anchor: None,
@@ -130,6 +132,7 @@ impl Document {
             table_delimiter,
             table_has_header: true,
             table_cache: None,
+            table_filter: TableFilterState::default(),
             active_cell: None,
             selected_columns: Vec::new(),
             column_selection_anchor: None,
@@ -339,6 +342,7 @@ impl Document {
         if self.table_delimiter != delimiter {
             self.table_delimiter = delimiter;
             self.table_cache = None;
+            self.table_filter.clear_all();
             self.active_cell = None;
             self.clear_column_selection();
         }
@@ -384,6 +388,20 @@ impl Document {
         self.table_cache
             .as_ref()
             .map(|t| (t.rows.len(), t.column_count))
+    }
+
+    /// Returns `(matched_body_rows, total_body_rows)` when column filters are active.
+    pub fn table_filtered_body_count(&self) -> Option<(usize, usize)> {
+        if !self.table_filter.has_active_filters() {
+            return None;
+        }
+        let table = self.table_cache.as_ref()?;
+        let start_row = usize::from(self.table_has_header && !table.rows.is_empty());
+        let total = table.rows.len().saturating_sub(start_row);
+        let matched = table
+            .filtered_row_indices(start_row, &self.table_filter)
+            .len();
+        Some((matched, total))
     }
 }
 
@@ -780,5 +798,28 @@ mod tests {
             suggested_export_file_name(None, Delimiter::Comma),
             "untitled.csv"
         );
+    }
+
+    #[test]
+    fn table_filtered_body_count_and_delimiter_reset_should_be_consistent() {
+        let mut doc = Document::from_parts(
+            1,
+            Some(PathBuf::from("users.csv")),
+            "name,role\nAlice,admin\nBob,user\nCarol,admin\n".to_owned(),
+        );
+        doc.ensure_table_cache();
+        assert_eq!(doc.table_filtered_body_count(), None);
+
+        doc.table_filter.ensure_len(2);
+        doc.table_filter.columns[1].query = "admin".to_owned();
+        assert_eq!(doc.table_filtered_body_count(), Some((2, 3)));
+
+        // Disabling header includes row 0 in total body count
+        doc.table_has_header = false;
+        assert_eq!(doc.table_filtered_body_count(), Some((2, 4)));
+
+        // Changing delimiter clears active column filters
+        doc.set_table_delimiter(Delimiter::Tab);
+        assert!(!doc.table_filter.has_active_filters());
     }
 }

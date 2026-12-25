@@ -3,7 +3,9 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::editor::document::{Document, ViewMode};
 use crate::editor::search::SearchState;
-use crate::editor::table::{column_letter, logical_row_for_byte_offset, Delimiter};
+use crate::editor::table::{
+    column_letter, logical_row_for_byte_offset, ColumnFilter, ColumnFilterMode, Delimiter,
+};
 
 /// Result of rendering the table view for a single frame.
 pub struct TableViewOutcome {
@@ -113,6 +115,51 @@ pub fn show_table_view(
                     add_col_clicked = true;
                 }
 
+                ui.separator();
+                let filter_active = doc.table_filter.has_active_filters();
+                let active_filter_count = doc.table_filter.active_filter_count();
+                let filter_btn_label = if active_filter_count > 0 {
+                    format!("🔍 フィルタ ({})", active_filter_count)
+                } else {
+                    "🔍 フィルタ".to_owned()
+                };
+                if ui
+                    .selectable_label(doc.table_filter.visible || filter_active, filter_btn_label)
+                    .on_hover_text("各列ヘッダーのフィルタ行を表示／非表示")
+                    .clicked()
+                {
+                    doc.table_filter.visible = !doc.table_filter.visible;
+                }
+
+                if doc.table_filter.visible || filter_active {
+                    if ui
+                        .selectable_label(doc.table_filter.case_sensitive, "Aa")
+                        .on_hover_text("大文字・小文字を区別")
+                        .clicked()
+                    {
+                        doc.table_filter.case_sensitive = !doc.table_filter.case_sensitive;
+                    }
+
+                    if let Some((matched, total)) = doc.table_filtered_body_count() {
+                        let count_text = egui::RichText::new(format!("{} / {} 行", matched, total))
+                            .small()
+                            .strong();
+                        let count_text = if matched == 0 {
+                            count_text.color(egui::Color32::from_rgb(230, 120, 80))
+                        } else {
+                            count_text
+                        };
+                        ui.label(count_text);
+                        if ui
+                            .small_button("✕ 解除")
+                            .on_hover_text("すべての列フィルタをクリア")
+                            .clicked()
+                        {
+                            doc.table_filter.clear_all();
+                        }
+                    }
+                }
+
                 if !doc.selected_columns.is_empty() {
                     ui.separator();
                     let sel_label = format_selected_columns(&doc.selected_columns);
@@ -199,6 +246,11 @@ pub fn show_table_view(
         doc.ensure_table_cache().add_row();
         doc.sync_content_from_table();
         changed = true;
+        if doc.table_filter.has_active_filters() {
+            status_message = Some(
+                "末尾に空行を追加しました（フィルタ条件により非表示の場合があります）".to_owned(),
+            );
+        }
     }
     if add_col_clicked {
         doc.ensure_table_cache().add_column();
@@ -252,20 +304,16 @@ pub fn show_table_view(
     let body_row_offset = usize::from(has_header);
     let body_row_count = row_count.saturating_sub(body_row_offset);
 
+    doc.table_filter.ensure_len(display_cols);
+    let show_filter_row = doc.table_filter.visible;
+    let filter_row_height = if show_filter_row { 26.0 } else { 0.0 };
+
     let row_height = (font_size + 12.0).max(26.0);
     let header_height = if has_header {
-        row_height + 24.0
+        row_height + 24.0 + filter_row_height
     } else {
-        26.0
+        26.0 + filter_row_height
     };
-
-    let scroll_to_body_row = scroll_to_logical_row.and_then(|logical_row| {
-        if has_header {
-            logical_row.checked_sub(1)
-        } else {
-            Some(logical_row)
-        }
-    });
 
     let match_bg = if dark_mode {
         egui::Color32::from_rgb(110, 88, 25)
@@ -303,13 +351,30 @@ pub fn show_table_view(
     let mut pending_right_click_select: Option<usize> = None;
     let mut deferred_col_action: Option<ColumnAction> = None;
 
+    let mut table_filter = std::mem::take(&mut doc.table_filter);
     let table_ref = doc.ensure_table_cache();
+    let filtered_rows: Option<Vec<usize>> = if table_filter.has_active_filters() {
+        Some(table_ref.filtered_row_indices(body_row_offset, &table_filter))
+    } else {
+        None
+    };
+    let visible_body_count = filtered_rows.as_ref().map_or(body_row_count, Vec::len);
+
+    let scroll_to_body_row = scroll_to_logical_row.and_then(|logical_row| {
+        if let Some(rows) = &filtered_rows {
+            rows.iter().position(|&r| r == logical_row)
+        } else if has_header {
+            logical_row.checked_sub(1)
+        } else {
+            Some(logical_row)
+        }
+    });
 
     egui::ScrollArea::horizontal()
         .id_salt(("table_hscroll", doc_id, delimiter))
         .show(ui, |ui| {
             let mut builder = TableBuilder::new(ui)
-                .id_salt(("table_grid", doc_id, delimiter, has_header))
+                .id_salt(("table_grid", doc_id, delimiter, has_header, show_filter_row))
                 .striped(true)
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -348,10 +413,19 @@ pub fn show_table_view(
                                     }
                                 });
                             }
+                            if show_filter_row {
+                                ui.label(egui::RichText::new("🔍").small().color(line_num_color))
+                                    .on_hover_text("各列で AND 絞り込み");
+                            }
                         });
                     });
 
-                    for col_idx in 0..display_cols {
+                    for (col_idx, col_filter) in table_filter
+                        .columns
+                        .iter_mut()
+                        .enumerate()
+                        .take(display_cols)
+                    {
                         let is_col_selected = selected_cols_snapshot.binary_search(&col_idx).is_ok();
                         header.col(|ui| {
                             ui.vertical(|ui| {
@@ -468,13 +542,25 @@ pub fn show_table_view(
                                         pending_cell_edit = Some((0, col_idx, buf));
                                     }
                                 }
+
+                                if show_filter_row {
+                                    render_column_filter_controls(
+                                        ui,
+                                        col_filter,
+                                        doc_id,
+                                        col_idx,
+                                        dark_mode,
+                                    );
+                                }
                             });
                         });
                     }
                 })
                 .body(|body| {
-                    body.rows(row_height, body_row_count, |mut row| {
-                        let actual_row = row.index() + body_row_offset;
+                    body.rows(row_height, visible_body_count, |mut row| {
+                        let actual_row = filtered_rows
+                            .as_ref()
+                            .map_or(row.index() + body_row_offset, |rows| rows[row.index()]);
 
                         row.col(|ui| {
                             let resp = ui.label(
@@ -523,6 +609,8 @@ pub fn show_table_view(
                     });
                 });
         });
+
+    doc.table_filter = table_filter;
 
     if let Some((col_idx, shift, cmd)) = pending_col_click {
         surrender_any_focus(ui.ctx());
@@ -648,6 +736,7 @@ fn apply_column_action(
         ColumnAction::Cut(cols) => {
             let count = cols.len();
             if let Some(extracted) = doc.ensure_table_cache().cut_columns(&cols) {
+                doc.table_filter.remove_columns(&cols);
                 doc.sync_content_from_table();
                 ctx.copy_text(extracted.clone());
                 *column_clipboard = Some(extracted);
@@ -661,6 +750,7 @@ fn apply_column_action(
         ColumnAction::Delete(cols) => {
             let count = cols.len();
             if doc.ensure_table_cache().delete_columns(&cols) {
+                doc.table_filter.remove_columns(&cols);
                 doc.sync_content_from_table();
                 doc.clear_column_selection();
                 doc.active_cell = None;
@@ -674,6 +764,7 @@ fn apply_column_action(
                 .ensure_table_cache()
                 .insert_columns_from_text(insert_at, &text);
             if inserted > 0 {
+                doc.table_filter.insert_columns(insert_at, inserted);
                 doc.sync_content_from_table();
                 doc.selected_columns = (insert_at..insert_at + inserted).collect();
                 doc.column_selection_anchor = Some(insert_at);
@@ -703,6 +794,77 @@ fn format_selected_columns(cols: &[usize]) -> String {
     } else {
         format!("{} 列", cols.len())
     }
+}
+
+fn render_column_filter_controls(
+    ui: &mut egui::Ui,
+    filter: &mut ColumnFilter,
+    doc_id: u64,
+    col_idx: usize,
+    dark_mode: bool,
+) {
+    let is_active = filter.is_active();
+    let active_color = if dark_mode {
+        egui::Color32::from_rgb(100, 175, 255)
+    } else {
+        egui::Color32::from_rgb(30, 100, 210)
+    };
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+
+        let mode_text = if is_active {
+            egui::RichText::new(filter.mode.short_label())
+                .small()
+                .strong()
+                .color(active_color)
+        } else {
+            egui::RichText::new(filter.mode.short_label()).small()
+        };
+
+        let menu_resp = ui.menu_button(mode_text, |ui| {
+            for mode in ColumnFilterMode::ALL {
+                let selected = filter.mode == mode;
+                if ui.selectable_label(selected, mode.menu_label()).clicked() {
+                    filter.mode = mode;
+                    ui.close_menu();
+                }
+            }
+        });
+        menu_resp
+            .response
+            .on_hover_text(format!("フィルタ条件: {}", filter.mode.menu_label()));
+
+        let clear_w = 18.0;
+        let spacing = ui.spacing().item_spacing.x;
+        let text_edit_margin = ui.spacing().button_padding.x * 2.0;
+        let reserved = if is_active { clear_w + spacing } else { 0.0 } + text_edit_margin + 4.0;
+        let input_width = (ui.available_width() - reserved).max(16.0);
+        let needs_query = filter.mode.needs_query();
+        let hint = if needs_query {
+            "フィルタ..."
+        } else {
+            "入力不要"
+        };
+
+        ui.add_enabled(
+            needs_query,
+            egui::TextEdit::singleline(&mut filter.query)
+                .id(egui::Id::new(("table_col_filter", doc_id, col_idx)))
+                .desired_width(input_width)
+                .clip_text(true)
+                .hint_text(hint),
+        );
+
+        if is_active
+            && ui
+                .add_sized(egui::vec2(clear_w, 18.0), egui::Button::new("×"))
+                .on_hover_text("この列のフィルタをクリア")
+                .clicked()
+        {
+            filter.clear();
+        }
+    });
 }
 
 // Cell editor needs coordinates, font/theme styling, and header flag for unique egui IDs.

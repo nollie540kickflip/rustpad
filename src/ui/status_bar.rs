@@ -128,6 +128,14 @@ pub fn show_status_bar(
                                 .small(),
                             );
                         }
+                        if let Some((matched, total)) = doc.table_filtered_body_count() {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!("フィルタ: {} / {} 行", matched, total))
+                                    .small()
+                                    .strong(),
+                            );
+                        }
                         if let Some((r, c)) = doc.active_cell {
                             ui.separator();
                             ui.label(
