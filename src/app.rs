@@ -30,11 +30,11 @@ const STATUS_DURATION: Duration = Duration::from_secs(4);
 enum PendingDialogKind {
     OpenFile,
     SaveAs {
-        tab_index: usize,
+        doc_id: u64,
         close_after_save: bool,
     },
     ExportDelimiter {
-        tab_index: usize,
+        doc_id: u64,
         from: Delimiter,
         to: Delimiter,
     },
@@ -156,28 +156,21 @@ impl EditorApp {
                 }
             },
             PendingDialogKind::SaveAs {
-                tab_index,
+                doc_id,
                 close_after_save,
             } => {
-                if tab_index >= self.tabs.tabs.len() {
+                let Some(tab_index) = self.tabs.tabs.iter().position(|d| d.id == doc_id) else {
                     return;
-                }
+                };
                 let encoding = self.tabs.tabs[tab_index].encoding;
                 match self.tabs.tabs[tab_index].save_to_path(path) {
                     Ok(outcome) => {
-                        if outcome.had_unmappable {
-                            self.set_status(format!(
-                                "保存しました（警告: {} で表現できない文字が置換されました）: {}",
-                                encoding.label(),
-                                outcome.path.display()
-                            ));
-                        } else {
-                            self.set_status(format!(
-                                "保存しました ({}): {}",
-                                encoding.label(),
-                                outcome.path.display()
-                            ));
-                        }
+                        self.set_status(format_save_status(
+                            "保存しました",
+                            encoding,
+                            &outcome.path,
+                            outcome.had_unmappable,
+                        ));
                         if close_after_save {
                             self.tabs.close_tab(tab_index);
                             self.pending_close_tab = None;
@@ -190,35 +183,23 @@ impl EditorApp {
                     }
                 }
             }
-            PendingDialogKind::ExportDelimiter {
-                tab_index,
-                from,
-                to,
-            } => {
-                if tab_index >= self.tabs.tabs.len() {
+            PendingDialogKind::ExportDelimiter { doc_id, from, to } => {
+                let Some(tab_index) = self.tabs.tabs.iter().position(|d| d.id == doc_id) else {
                     return;
-                }
+                };
                 let doc = &self.tabs.tabs[tab_index];
                 let encoding = doc.encoding;
                 let converted = doc.export_converted_text(from, to);
                 let (bytes, had_unmappable) = encode_text(&converted, encoding);
                 match fs::write(&path, bytes) {
                     Ok(()) => {
-                        if had_unmappable {
-                            self.set_status(format!(
-                                "{} に変換して保存しました（警告: {} で表現できない文字が置換されました）: {}",
-                                to.format_name(),
-                                encoding.label(),
-                                path.display()
-                            ));
-                        } else {
-                            self.set_status(format!(
-                                "{} に変換して保存しました ({}): {}",
-                                to.format_name(),
-                                encoding.label(),
-                                path.display()
-                            ));
-                        }
+                        let action = format!("{} に変換して保存しました", to.format_name());
+                        self.set_status(format_save_status(
+                            &action,
+                            encoding,
+                            &path,
+                            had_unmappable,
+                        ));
                     }
                     Err(err) => {
                         self.set_status(format!("変換保存エラー: {}", err));
@@ -251,19 +232,12 @@ impl EditorApp {
         let encoding = self.tabs.tabs[index].encoding;
         match self.tabs.tabs[index].save() {
             Ok(Some(outcome)) => {
-                if outcome.had_unmappable {
-                    self.set_status(format!(
-                        "保存しました（警告: {} で表現できない文字が置換されました）: {}",
-                        encoding.label(),
-                        outcome.path.display()
-                    ));
-                } else {
-                    self.set_status(format!(
-                        "保存しました ({}): {}",
-                        encoding.label(),
-                        outcome.path.display()
-                    ));
-                }
+                self.set_status(format_save_status(
+                    "保存しました",
+                    encoding,
+                    &outcome.path,
+                    outcome.had_unmappable,
+                ));
                 true
             }
             Ok(None) => {
@@ -281,6 +255,7 @@ impl EditorApp {
         if index >= self.tabs.tabs.len() {
             return;
         }
+        let doc_id = self.tabs.tabs[index].id;
         let suggested = self.tabs.tabs[index].display_name();
         let parent_dir = self.tabs.tabs[index]
             .path
@@ -291,7 +266,7 @@ impl EditorApp {
         self.spawn_file_dialog(
             ctx,
             PendingDialogKind::SaveAs {
-                tab_index: index,
+                doc_id,
                 close_after_save,
             },
             move || {
@@ -382,6 +357,7 @@ impl EditorApp {
             return;
         }
         let doc = &self.tabs.tabs[index];
+        let doc_id = doc.id;
         let suggested = suggested_export_file_name(doc.path.as_deref(), to);
         let parent_dir = doc
             .path
@@ -394,11 +370,7 @@ impl EditorApp {
 
         self.spawn_file_dialog(
             ctx,
-            PendingDialogKind::ExportDelimiter {
-                tab_index: index,
-                from,
-                to,
-            },
+            PendingDialogKind::ExportDelimiter { doc_id, from, to },
             move || {
                 let mut dialog = FileDialog::new()
                     .set_file_name(&suggested)
@@ -502,7 +474,8 @@ impl EditorApp {
             }
             MenuAction::ToggleTableHeader => {
                 let doc = self.tabs.active_doc_mut();
-                doc.table_has_header = !doc.table_has_header;
+                doc.table.has_header = !doc.table.has_header;
+                doc.invalidate_table_filter_cache();
             }
             MenuAction::ToggleMarkdownPreview => {
                 let doc = self.tabs.active_doc_mut();
@@ -619,8 +592,8 @@ impl eframe::App for EditorApp {
             MenuBarState {
                 dark_mode: self.dark_mode,
                 view_mode: doc.view_mode,
-                table_has_header: doc.table_has_header,
-                markdown_preview: doc.markdown_preview,
+                table_has_header: doc.table.has_header,
+                markdown_preview: doc.markdown.enabled,
                 show_whitespace: self.show_whitespace,
                 encoding: doc.encoding,
                 line_ending: doc.line_ending,
@@ -731,7 +704,7 @@ impl eframe::App for EditorApp {
 
         {
             let doc = self.tabs.active_doc_mut();
-            if doc.view_mode == ViewMode::Text && doc.markdown_preview {
+            if doc.view_mode == ViewMode::Text && doc.markdown.enabled {
                 show_markdown_preview(ctx, doc, self.font_size, self.dark_mode);
             }
         }
@@ -795,6 +768,24 @@ impl eframe::App for EditorApp {
         }
 
         self.update_window_title(ctx);
+    }
+}
+
+fn format_save_status(
+    action_label: &str,
+    encoding: TextEncoding,
+    path: &std::path::Path,
+    had_unmappable: bool,
+) -> String {
+    if had_unmappable {
+        format!(
+            "{}（警告: {} で表現できない文字が置換されました）: {}",
+            action_label,
+            encoding.label(),
+            path.display()
+        )
+    } else {
+        format!("{} ({}): {}", action_label, encoding.label(), path.display())
     }
 }
 

@@ -127,77 +127,136 @@ impl SearchState {
     }
 }
 
-/// テキスト内のすべての検索一致箇所を重複なしで抽出する（UTF-8 / 日本語対応）
+/// テキスト内のすべての検索一致箇所を重複なしで抽出する（UTF-8 / 日本語対応、全文 Vec 確保なし）
 pub fn find_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
     if query.is_empty() || text.is_empty() {
         return Vec::new();
     }
 
-    let text_chars: Vec<(usize, char)> = text.char_indices().collect();
-    let query_chars: Vec<char> = if case_sensitive {
-        query.chars().collect()
-    } else {
-        query.chars().flat_map(char::to_lowercase).collect()
-    };
+    if case_sensitive {
+        return find_matches_case_sensitive(text, query);
+    }
+    if query.is_ascii() {
+        return find_matches_ascii_insensitive(text, query);
+    }
+    find_matches_unicode_insensitive(text, query)
+}
 
-    if query_chars.is_empty() || text_chars.len() < query_chars.len() {
+fn find_matches_case_sensitive(text: &str, query: &str) -> Vec<SearchMatch> {
+    let query_char_len = query.chars().count();
+    let mut matches = Vec::new();
+    let mut prev_byte = 0usize;
+    let mut prev_char = 0usize;
+
+    for (byte_start, _) in text.match_indices(query) {
+        let char_start = prev_char + text[prev_byte..byte_start].chars().count();
+        let byte_end = byte_start + query.len();
+        let char_end = char_start + query_char_len;
+        matches.push(SearchMatch {
+            byte_start,
+            byte_end,
+            char_start,
+            char_end,
+        });
+        prev_byte = byte_end;
+        prev_char = char_end;
+    }
+
+    matches
+}
+
+fn find_matches_ascii_insensitive(text: &str, query: &str) -> Vec<SearchMatch> {
+    let q_bytes = query.as_bytes();
+    let q_len = q_bytes.len();
+    let t_bytes = text.as_bytes();
+    if t_bytes.len() < q_len {
         return Vec::new();
     }
 
     let mut matches = Vec::new();
-    let mut i = 0usize;
-    while i + query_chars.len() <= text_chars.len() {
-        let mut matched = true;
-        let mut j = 0usize;
-        let mut t_pos = i;
+    let mut next_allowed_byte = 0usize;
 
-        while j < query_chars.len() {
-            if t_pos >= text_chars.len() {
+    for (char_idx, (byte_start, _)) in text.char_indices().enumerate() {
+        if byte_start < next_allowed_byte {
+            continue;
+        }
+        let Some(slice) = t_bytes.get(byte_start..byte_start + q_len) else {
+            break;
+        };
+        if slice.eq_ignore_ascii_case(q_bytes) {
+            let byte_end = byte_start + q_len;
+            matches.push(SearchMatch {
+                byte_start,
+                byte_end,
+                char_start: char_idx,
+                char_end: char_idx + q_len,
+            });
+            next_allowed_byte = byte_end;
+        }
+    }
+
+    matches
+}
+
+fn find_matches_unicode_insensitive(text: &str, query: &str) -> Vec<SearchMatch> {
+    let query_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if query_chars.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    let mut iter = text.char_indices().enumerate();
+    let mut next_allowed_char = 0usize;
+
+    while let Some((char_start, (byte_start, first_ch))) = iter.next() {
+        if char_start < next_allowed_char {
+            continue;
+        }
+
+        let mut j = 0usize;
+        let mut matched = true;
+        for lower_ch in first_ch.to_lowercase() {
+            if j >= query_chars.len() || lower_ch != query_chars[j] {
                 matched = false;
                 break;
             }
-            let ch = text_chars[t_pos].1;
-            if case_sensitive {
-                if ch != query_chars[j] {
+            j += 1;
+        }
+        if !matched {
+            continue;
+        }
+
+        let mut lookahead = iter.clone();
+        let mut char_end = char_start + 1;
+        let mut byte_end = byte_start + first_ch.len_utf8();
+
+        while j < query_chars.len() {
+            let Some((next_char_idx, (next_byte_idx, next_ch))) = lookahead.next() else {
+                matched = false;
+                break;
+            };
+            for lower_ch in next_ch.to_lowercase() {
+                if j >= query_chars.len() || lower_ch != query_chars[j] {
                     matched = false;
                     break;
                 }
                 j += 1;
-                t_pos += 1;
-            } else {
-                let mut lower_iter = ch.to_lowercase();
-                let mut sub_ok = true;
-                for lower_ch in &mut lower_iter {
-                    if j >= query_chars.len() || lower_ch != query_chars[j] {
-                        sub_ok = false;
-                        break;
-                    }
-                    j += 1;
-                }
-                if !sub_ok {
-                    matched = false;
-                    break;
-                }
-                t_pos += 1;
             }
+            if !matched {
+                break;
+            }
+            char_end = next_char_idx + 1;
+            byte_end = next_byte_idx + next_ch.len_utf8();
         }
 
         if matched {
-            let byte_start = text_chars[i].0;
-            let byte_end = if t_pos < text_chars.len() {
-                text_chars[t_pos].0
-            } else {
-                text.len()
-            };
             matches.push(SearchMatch {
                 byte_start,
                 byte_end,
-                char_start: i,
-                char_end: t_pos,
+                char_start,
+                char_end,
             });
-            i = t_pos.max(i + 1);
-        } else {
-            i += 1;
+            next_allowed_char = char_end;
         }
     }
 

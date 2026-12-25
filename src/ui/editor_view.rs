@@ -12,6 +12,7 @@ use crate::editor::rect_selection::{
 };
 use crate::editor::search::SearchState;
 use crate::editor::whitespace::{scan_line_specials, SpecialCharKind};
+use crate::ui::theme::EditorTheme;
 
 /// メインのエディタ領域（行番号ガター + シンタックスハイライト付き TextEdit）を描画する。
 /// テキストが変更された場合は true を返す。
@@ -44,16 +45,9 @@ pub fn show_editor_view(
         let _ = write!(&mut gutter_text, "{:>width$}", line_no, width = digits);
     }
 
-    let gutter_bg = if dark_mode {
-        egui::Color32::from_rgb(30, 32, 38)
-    } else {
-        egui::Color32::from_rgb(240, 242, 246)
-    };
-    let gutter_fg = if dark_mode {
-        egui::Color32::from_rgb(130, 140, 155)
-    } else {
-        egui::Color32::from_rgb(120, 128, 140)
-    };
+    let theme = EditorTheme::from_dark_mode(dark_mode);
+    let gutter_bg = theme.gutter_bg;
+    let gutter_fg = theme.gutter_fg;
 
     let mut layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
         let opts = HighlightOptions {
@@ -235,8 +229,7 @@ fn handle_rect_keyboard_events(
                         }
                         _ => {}
                     }
-                    doc.rect_selection = Some(rect);
-                    doc.cursor_char_index = grid_pos_to_char_index(&doc.content, rect.active);
+                    sync_rect_selection(doc, rect);
                     continue;
                 }
             }
@@ -262,22 +255,19 @@ fn handle_rect_keyboard_events(
                     if delete_selection(&mut doc.content, &mut rect) {
                         text_changed = true;
                     }
-                    doc.rect_selection = Some(rect);
-                    doc.cursor_char_index = grid_pos_to_char_index(&doc.content, rect.active);
+                    sync_rect_selection(doc, rect);
                 }
                 egui::Event::Paste(pasted) => {
                     if paste_text(&mut doc.content, &mut rect, pasted) {
                         text_changed = true;
                     }
-                    doc.rect_selection = Some(rect);
-                    doc.cursor_char_index = grid_pos_to_char_index(&doc.content, rect.active);
+                    sync_rect_selection(doc, rect);
                 }
                 egui::Event::Text(text) => {
                     if insert_text(&mut doc.content, &mut rect, text) {
                         text_changed = true;
                     }
-                    doc.rect_selection = Some(rect);
-                    doc.cursor_char_index = grid_pos_to_char_index(&doc.content, rect.active);
+                    sync_rect_selection(doc, rect);
                 }
                 egui::Event::Key {
                     key: egui::Key::Backspace,
@@ -288,8 +278,7 @@ fn handle_rect_keyboard_events(
                     if backspace(&mut doc.content, &mut rect) {
                         text_changed = true;
                     }
-                    doc.rect_selection = Some(rect);
-                    doc.cursor_char_index = grid_pos_to_char_index(&doc.content, rect.active);
+                    sync_rect_selection(doc, rect);
                 }
                 egui::Event::Key {
                     key: egui::Key::Delete,
@@ -300,8 +289,7 @@ fn handle_rect_keyboard_events(
                     if delete_selection(&mut doc.content, &mut rect) {
                         text_changed = true;
                     }
-                    doc.rect_selection = Some(rect);
-                    doc.cursor_char_index = grid_pos_to_char_index(&doc.content, rect.active);
+                    sync_rect_selection(doc, rect);
                 }
                 egui::Event::Key {
                     key: egui::Key::Tab,
@@ -312,8 +300,7 @@ fn handle_rect_keyboard_events(
                     if insert_text(&mut doc.content, &mut rect, "    ") {
                         text_changed = true;
                     }
-                    doc.rect_selection = Some(rect);
-                    doc.cursor_char_index = grid_pos_to_char_index(&doc.content, rect.active);
+                    sync_rect_selection(doc, rect);
                 }
                 egui::Event::Key {
                     key:
@@ -345,6 +332,11 @@ fn handle_rect_keyboard_events(
     }
 
     text_changed
+}
+
+fn sync_rect_selection(doc: &mut Document, rect: RectSelection) {
+    doc.rect_selection = Some(rect);
+    doc.cursor_char_index = grid_pos_to_char_index(&doc.content, rect.active);
 }
 
 fn handle_rect_pointer_events(
@@ -447,16 +439,9 @@ fn paint_rect_selection(
     char_width: f32,
     dark_mode: bool,
 ) {
-    let fill_color = if dark_mode {
-        egui::Color32::from_rgba_unmultiplied(66, 150, 250, 95)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(50, 130, 240, 80)
-    };
-    let caret_color = if dark_mode {
-        egui::Color32::from_rgb(130, 195, 255)
-    } else {
-        egui::Color32::from_rgb(20, 95, 210)
-    };
+    let theme = EditorTheme::from_dark_mode(dark_mode);
+    let fill_color = theme.rect_selection_fill;
+    let caret_color = theme.rect_selection_caret;
 
     let painter = ui.painter();
     let start_line = rect.start_line();
@@ -500,36 +485,13 @@ fn paint_whitespace_overlay(
     let clip = ui.clip_rect();
     let painter = ui.painter();
 
-    let half_space_color = if dark_mode {
-        egui::Color32::from_rgba_unmultiplied(150, 165, 190, 115)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(120, 135, 160, 135)
-    };
-    let full_space_color = if dark_mode {
-        egui::Color32::from_rgba_unmultiplied(245, 175, 70, 200)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(215, 120, 15, 210)
-    };
-    let tab_color = if dark_mode {
-        egui::Color32::from_rgba_unmultiplied(110, 185, 220, 150)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(50, 135, 185, 165)
-    };
-    let lf_color = if dark_mode {
-        egui::Color32::from_rgba_unmultiplied(130, 150, 180, 130)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(110, 130, 160, 150)
-    };
-    let crlf_color = if dark_mode {
-        egui::Color32::from_rgba_unmultiplied(175, 145, 230, 170)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(125, 80, 195, 180)
-    };
-    let invisible_color = if dark_mode {
-        egui::Color32::from_rgba_unmultiplied(245, 95, 160, 215)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(210, 35, 110, 215)
-    };
+    let theme = EditorTheme::from_dark_mode(dark_mode);
+    let half_space_color = theme.half_space;
+    let full_space_color = theme.full_space;
+    let tab_color = theme.tab_char;
+    let lf_color = theme.lf_eol;
+    let crlf_color = theme.crlf_eol;
+    let invisible_color = theme.invisible_char;
 
     let eol_font = egui::FontId::monospace((font_size * 0.78).max(10.0));
     let dot_radius = (font_size * 0.1).clamp(1.2, 2.2);

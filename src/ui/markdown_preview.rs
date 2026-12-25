@@ -5,6 +5,7 @@ use egui_extras::syntax_highlighting::{self, CodeTheme};
 use crate::editor::document::Document;
 use crate::editor::markdown::{Inline, MarkdownBlock, TableAlign};
 use crate::ui::mermaid_view::render_mermaid_block;
+use crate::ui::theme::EditorTheme;
 
 /// Renders the resizable right-side Markdown live preview panel.
 pub fn show_markdown_preview(
@@ -64,15 +65,23 @@ pub fn show_markdown_preview(
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(16, 12))
                         .show(ui, |ui| {
-                            if let Some(blocks) = doc.markdown_cache.as_deref() {
-                                render_blocks(ui, blocks, doc_id, font_size, dark_mode);
+                            if let Some(blocks) = doc.markdown.cache.as_deref() {
+                                let mut block_counter = 0usize;
+                                render_blocks(
+                                    ui,
+                                    blocks,
+                                    doc_id,
+                                    font_size,
+                                    dark_mode,
+                                    &mut block_counter,
+                                );
                             }
                         });
                 });
         });
 
     if close_requested {
-        doc.markdown_preview = false;
+        doc.markdown.enabled = false;
     }
 }
 
@@ -82,8 +91,11 @@ fn render_blocks(
     doc_id: u64,
     font_size: f32,
     dark_mode: bool,
+    block_counter: &mut usize,
 ) {
     for (idx, block) in blocks.iter().enumerate() {
+        let unique_id = *block_counter;
+        *block_counter += 1;
         match block {
             MarkdownBlock::Heading { level, inlines } => {
                 if idx > 0 {
@@ -108,15 +120,15 @@ fn render_blocks(
                 ui.add_space(8.0);
             }
             MarkdownBlock::CodeBlock { lang, code } => {
-                render_code_block(ui, lang, code, doc_id, idx, font_size, dark_mode);
+                render_code_block(ui, lang, code, doc_id, unique_id, font_size, dark_mode);
                 ui.add_space(8.0);
             }
             MarkdownBlock::Mermaid { source, diagram } => {
-                render_mermaid_block(ui, source, diagram, doc_id, idx, font_size, dark_mode);
+                render_mermaid_block(ui, source, diagram, doc_id, unique_id, font_size, dark_mode);
                 ui.add_space(8.0);
             }
             MarkdownBlock::BlockQuote(inner) => {
-                render_blockquote(ui, inner, doc_id, font_size, dark_mode);
+                render_blockquote(ui, inner, doc_id, font_size, dark_mode, block_counter);
                 ui.add_space(8.0);
             }
             MarkdownBlock::List(items) => {
@@ -156,7 +168,16 @@ fn render_blocks(
                 alignments,
                 rows,
             } => {
-                render_table(ui, headers, alignments, rows, doc_id, idx, font_size, dark_mode);
+                render_table(
+                    ui,
+                    headers,
+                    alignments,
+                    rows,
+                    doc_id,
+                    unique_id,
+                    font_size,
+                    dark_mode,
+                );
                 ui.add_space(10.0);
             }
             MarkdownBlock::ThematicBreak => {
@@ -177,16 +198,9 @@ fn render_code_block(
     font_size: f32,
     dark_mode: bool,
 ) {
-    let code_bg = if dark_mode {
-        egui::Color32::from_rgb(24, 26, 32)
-    } else {
-        egui::Color32::from_rgb(244, 246, 250)
-    };
-    let border_color = if dark_mode {
-        egui::Color32::from_rgb(56, 60, 72)
-    } else {
-        egui::Color32::from_rgb(210, 216, 226)
-    };
+    let theme = EditorTheme::from_dark_mode(dark_mode);
+    let code_bg = theme.code_bg;
+    let border_color = theme.code_border;
 
     egui::Frame::NONE
         .fill(code_bg)
@@ -229,17 +243,11 @@ fn render_blockquote(
     doc_id: u64,
     font_size: f32,
     dark_mode: bool,
+    block_counter: &mut usize,
 ) {
-    let bg = if dark_mode {
-        egui::Color32::from_rgb(32, 36, 44)
-    } else {
-        egui::Color32::from_rgb(242, 245, 250)
-    };
-    let bar_color = if dark_mode {
-        egui::Color32::from_rgb(90, 145, 225)
-    } else {
-        egui::Color32::from_rgb(66, 133, 244)
-    };
+    let theme = EditorTheme::from_dark_mode(dark_mode);
+    let bg = theme.blockquote_bg;
+    let bar_color = theme.blockquote_bar;
 
     let resp = egui::Frame::NONE
         .fill(bg)
@@ -251,7 +259,7 @@ fn render_blockquote(
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            render_blocks(ui, inner, doc_id, font_size, dark_mode);
+            render_blocks(ui, inner, doc_id, font_size, dark_mode, block_counter);
         });
 
     let rect = resp.response.rect;
@@ -325,6 +333,16 @@ fn render_aligned_cell(
     });
 }
 
+fn contains_link_or_break(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Link { .. } | Inline::LineBreak => true,
+        Inline::Bold(children)
+        | Inline::Italic(children)
+        | Inline::Strikethrough(children) => contains_link_or_break(children),
+        Inline::Text(_) | Inline::Code(_) => false,
+    })
+}
+
 fn render_inlines(
     ui: &mut egui::Ui,
     inlines: &[Inline],
@@ -332,11 +350,7 @@ fn render_inlines(
     default_bold: bool,
     dark_mode: bool,
 ) {
-    let has_links_or_breaks = inlines
-        .iter()
-        .any(|i| matches!(i, Inline::Link { .. } | Inline::LineBreak));
-
-    if !has_links_or_breaks {
+    if !contains_link_or_break(inlines) {
         let mut job = LayoutJob::default();
         append_inlines_to_job(
             &mut job,
@@ -352,49 +366,97 @@ fn render_inlines(
         return;
     }
 
-    // Split by explicit LineBreak into stacked rows, and render links as clickable hyperlinks.
+    // Split by explicit LineBreak into stacked rows, and render links (including styled links)
+    // as clickable hyperlinks.
     for line_slice in inlines.split(|i| matches!(i, Inline::LineBreak)) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let mut job = LayoutJob::default();
             let text_color = ui.visuals().text_color();
 
-            for item in line_slice {
-                if let Inline::Link { label, url } = item {
-                    if !job.is_empty() {
-                        ui.label(std::mem::take(&mut job));
-                    }
-                    let rich = egui::RichText::new(label).size(font_size);
-                    let rich = if default_bold { rich.strong() } else { rich };
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        ui.hyperlink_to(rich, url);
-                    } else {
-                        let link_color = if dark_mode {
-                            egui::Color32::from_rgb(120, 180, 255)
-                        } else {
-                            egui::Color32::from_rgb(20, 100, 210)
-                        };
-                        ui.label(rich.color(link_color).underline())
-                            .on_hover_text(url);
-                    }
-                } else {
-                    append_inlines_to_job(
-                        &mut job,
-                        std::slice::from_ref(item),
-                        font_size,
-                        default_bold,
-                        false,
-                        false,
-                        text_color,
-                        dark_mode,
-                    );
-                }
-            }
+            render_inline_stream(
+                ui,
+                &mut job,
+                line_slice,
+                font_size,
+                default_bold,
+                false,
+                false,
+                text_color,
+                dark_mode,
+            );
 
             if !job.is_empty() {
                 ui.label(job);
             }
         });
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn render_inline_stream(
+    ui: &mut egui::Ui,
+    job: &mut LayoutJob,
+    inlines: &[Inline],
+    font_size: f32,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    text_color: egui::Color32,
+    dark_mode: bool,
+) {
+    for item in inlines {
+        match item {
+            Inline::Link { label, url } => {
+                if !job.is_empty() {
+                    ui.label(std::mem::take(job));
+                }
+                let mut rich = egui::RichText::new(label).size(font_size);
+                if bold {
+                    rich = rich.strong();
+                }
+                if italic {
+                    rich = rich.italics();
+                }
+                if strike {
+                    rich = rich.strikethrough();
+                }
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    ui.hyperlink_to(rich, url);
+                } else {
+                    let link_color = EditorTheme::from_dark_mode(dark_mode).link;
+                    ui.label(rich.color(link_color).underline())
+                        .on_hover_text(url);
+                }
+            }
+            Inline::Bold(children) if contains_link_or_break(children) => {
+                render_inline_stream(
+                    ui, job, children, font_size, true, italic, strike, text_color, dark_mode,
+                );
+            }
+            Inline::Italic(children) if contains_link_or_break(children) => {
+                render_inline_stream(
+                    ui, job, children, font_size, bold, true, strike, text_color, dark_mode,
+                );
+            }
+            Inline::Strikethrough(children) if contains_link_or_break(children) => {
+                render_inline_stream(
+                    ui, job, children, font_size, bold, italic, true, text_color, dark_mode,
+                );
+            }
+            other => {
+                append_inlines_to_job(
+                    job,
+                    std::slice::from_ref(other),
+                    font_size,
+                    bold,
+                    italic,
+                    strike,
+                    text_color,
+                    dark_mode,
+                );
+            }
+        }
     }
 }
 
@@ -409,16 +471,9 @@ fn append_inlines_to_job(
     base_color: egui::Color32,
     dark_mode: bool,
 ) {
-    let code_bg = if dark_mode {
-        egui::Color32::from_rgb(48, 52, 64)
-    } else {
-        egui::Color32::from_rgb(232, 236, 244)
-    };
-    let code_fg = if dark_mode {
-        egui::Color32::from_rgb(235, 180, 120)
-    } else {
-        egui::Color32::from_rgb(180, 50, 75)
-    };
+    let theme = EditorTheme::from_dark_mode(dark_mode);
+    let code_bg = theme.inline_code_bg;
+    let code_fg = theme.inline_code_fg;
 
     for inline in inlines {
         match inline {
@@ -430,11 +485,7 @@ fn append_inlines_to_job(
                     ..Default::default()
                 };
                 if bold {
-                    fmt.color = if dark_mode {
-                        egui::Color32::from_rgb(245, 247, 252)
-                    } else {
-                        egui::Color32::from_rgb(18, 22, 30)
-                    };
+                    fmt.color = theme.bold_text;
                 }
                 if strike {
                     fmt.strikethrough = egui::Stroke::new(1.0_f32, base_color);
@@ -466,11 +517,7 @@ fn append_inlines_to_job(
                 );
             }
             Inline::Link { label, .. } => {
-                let link_color = if dark_mode {
-                    egui::Color32::from_rgb(120, 180, 255)
-                } else {
-                    egui::Color32::from_rgb(20, 100, 210)
-                };
+                let link_color = theme.link;
                 let fmt = egui::TextFormat {
                     font_id: egui::FontId::proportional(font_size),
                     color: link_color,

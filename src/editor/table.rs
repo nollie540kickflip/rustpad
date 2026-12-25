@@ -1,3 +1,5 @@
+use crate::editor::encoding::{detect_line_ending, LineEndingKind};
+
 /// Supported field delimiters for tabular documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Delimiter {
@@ -46,22 +48,6 @@ impl Delimiter {
         match self {
             Self::Comma => "CSV",
             Self::Tab => "TSV",
-        }
-    }
-}
-
-/// Line ending style preserved across parse/serialize round-trips.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineEnding {
-    Lf,
-    CrLf,
-}
-
-impl LineEnding {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Lf => "\n",
-            Self::CrLf => "\r\n",
         }
     }
 }
@@ -210,7 +196,7 @@ pub struct TableData {
     pub delimiter: Delimiter,
     pub rows: Vec<Vec<String>>,
     pub column_count: usize,
-    pub line_ending: LineEnding,
+    pub line_ending: LineEndingKind,
     pub has_trailing_newline: bool,
     pub has_bom: bool,
 }
@@ -224,11 +210,7 @@ impl TableData {
             None => (false, input),
         };
 
-        let line_ending = if body.contains("\r\n") {
-            LineEnding::CrLf
-        } else {
-            LineEnding::Lf
-        };
+        let (line_ending, _) = detect_line_ending(body);
 
         if body.is_empty() {
             return Self {
@@ -698,7 +680,7 @@ mod tests {
         let table = TableData::parse(input, Delimiter::Comma);
 
         assert!(table.has_bom);
-        assert_eq!(table.line_ending, LineEnding::CrLf);
+        assert_eq!(table.line_ending, LineEndingKind::CrLf);
         assert!(table.has_trailing_newline);
         assert_eq!(table.serialize(), input);
     }

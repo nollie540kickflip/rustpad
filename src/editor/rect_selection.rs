@@ -107,7 +107,10 @@ pub fn grid_pos_to_char_index(content: &str, pos: GridPos) -> usize {
 pub fn extract_text(content: &str, rect: RectSelection) -> String {
     let (lines, _) = split_lines_preserving_empty(content);
     let start_line = rect.start_line();
-    let end_line = rect.end_line().min(lines.len().saturating_sub(1));
+    if start_line >= lines.len() {
+        return String::new();
+    }
+    let end_line = rect.end_line().min(lines.len() - 1);
     let start_col = rect.start_col();
     let end_col = rect.end_col();
 
@@ -133,7 +136,10 @@ pub fn extract_text(content: &str, rect: RectSelection) -> String {
 pub fn delete_selection(content: &mut String, rect: &mut RectSelection) -> bool {
     let (mut lines, line_ending) = split_lines_preserving_empty(content);
     let start_line = rect.start_line();
-    let end_line = rect.end_line().min(lines.len().saturating_sub(1));
+    if start_line >= lines.len() {
+        return false;
+    }
+    let end_line = rect.end_line().min(lines.len() - 1);
     let start_col = rect.start_col();
     let end_col = rect.end_col();
     let mut changed = false;
@@ -182,7 +188,10 @@ pub fn backspace(content: &mut String, rect: &mut RectSelection) -> bool {
 
     let (mut lines, line_ending) = split_lines_preserving_empty(content);
     let start_line = rect.start_line();
-    let end_line = rect.end_line().min(lines.len().saturating_sub(1));
+    if start_line >= lines.len() {
+        return false;
+    }
+    let end_line = rect.end_line().min(lines.len() - 1);
     let target_col = col - 1;
     let mut changed = false;
 
@@ -213,7 +222,10 @@ pub fn insert_text(content: &mut String, rect: &mut RectSelection, text: &str) -
 
     let (mut lines, line_ending) = split_lines_preserving_empty(content);
     let start_line = rect.start_line();
-    let end_line = rect.end_line().min(lines.len().saturating_sub(1));
+    if start_line >= lines.len() {
+        return false;
+    }
+    let end_line = rect.end_line().min(lines.len() - 1);
     let start_col = rect.start_col();
     let end_col = rect.end_col();
 
@@ -377,5 +389,19 @@ mod tests {
         let pos = char_index_to_grid_pos(content, 6); // 'u' in "Rust"
         assert_eq!(pos, GridPos::new(2, 1));
         assert_eq!(grid_pos_to_char_index(content, pos), 6);
+    }
+
+    #[test]
+    fn out_of_bounds_start_line_should_not_panic() {
+        let mut content = "only one line".to_owned();
+        let mut rect = RectSelection::new(GridPos::new(5, 0), GridPos::new(7, 3));
+
+        assert_eq!(extract_text(&content, rect), "");
+        assert!(!delete_selection(&mut content, &mut rect));
+        assert!(!insert_text(&mut content, &mut rect, "x"));
+
+        let mut caret = RectSelection::new(GridPos::new(5, 2), GridPos::new(7, 2));
+        assert!(!backspace(&mut content, &mut caret));
+        assert_eq!(content, "only one line");
     }
 }

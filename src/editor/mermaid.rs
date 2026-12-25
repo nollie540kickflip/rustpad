@@ -501,26 +501,27 @@ fn ensure_participant(
 }
 
 fn parse_sequence_message(line: &str) -> Option<(String, String, SeqArrow, String)> {
-    let (arrow_str, arrow_kind) = if line.contains("-->>") {
+    let (header, label_part) = match line.split_once(':') {
+        Some((h, lbl)) => (h, lbl.trim()),
+        None => (line, ""),
+    };
+
+    let (arrow_str, arrow_kind) = if header.contains("-->>") {
         ("-->>", SeqArrow::DashedArrow)
-    } else if line.contains("->>") {
+    } else if header.contains("->>") {
         ("->>", SeqArrow::SolidArrow)
-    } else if line.contains("-->") {
+    } else if header.contains("-->") {
         ("-->", SeqArrow::DashedArrow)
-    } else if line.contains("->") {
+    } else if header.contains("->") {
         ("->", SeqArrow::SolidArrow)
     } else {
         return None;
     };
 
-    let (left, right) = line.split_once(arrow_str)?;
+    let (left, right) = header.split_once(arrow_str)?;
     let from = left.trim().to_owned();
-    let (to_part, label_part) = match right.split_once(':') {
-        Some((to, lbl)) => (to.trim(), lbl.trim()),
-        None => (right.trim(), ""),
-    };
     // Strip optional +/- activation shorthand attached to target
-    let to = to_part.trim_start_matches(['+', '-']).trim().to_owned();
+    let to = right.trim().trim_start_matches(['+', '-']).trim().to_owned();
     if from.is_empty() || to.is_empty() {
         return None;
     }

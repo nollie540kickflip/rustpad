@@ -164,25 +164,16 @@ pub fn show_menu_bar(ctx: &egui::Context, state: MenuBarState) -> Option<MenuAct
                 }
                 ui.separator();
                 ui.menu_button("文字コードを変換（保存時に適用）", |ui| {
-                    for enc in TextEncoding::ALL {
-                        let label = if state.encoding == enc {
-                            format!("✓ {}", enc.label())
-                        } else {
-                            format!("   {}", enc.label())
-                        };
-                        if ui.button(label).clicked() {
-                            action = Some(MenuAction::SetEncoding(enc));
-                            ui.close_menu();
-                        }
+                    if let Some(enc) = show_encoding_picker(ui, Some(state.encoding)) {
+                        action = Some(MenuAction::SetEncoding(enc));
+                        ui.close_menu();
                     }
                 });
                 ui.add_enabled_ui(state.has_file_path, |ui| {
                     ui.menu_button("文字コードを指定して開き直す", |ui| {
-                        for enc in TextEncoding::ALL {
-                            if ui.button(enc.label()).clicked() {
-                                action = Some(MenuAction::ReopenWithEncoding(enc));
-                                ui.close_menu();
-                            }
+                        if let Some(enc) = show_encoding_picker(ui, None) {
+                            action = Some(MenuAction::ReopenWithEncoding(enc));
+                            ui.close_menu();
                         }
                     });
                 });
@@ -225,17 +216,11 @@ pub fn show_menu_bar(ctx: &egui::Context, state: MenuBarState) -> Option<MenuAct
                 ui.separator();
                 ui.add_enabled_ui(editable, |ui| {
                     ui.menu_button("改行コードを変換", |ui| {
-                        for eol in LineEndingKind::ALL {
-                            let is_current = !state.line_ending_mixed && state.line_ending == eol;
-                            let label = if is_current {
-                                format!("✓ {}", eol.menu_label())
-                            } else {
-                                format!("   {}", eol.menu_label())
-                            };
-                            if ui.button(label).clicked() {
-                                action = Some(MenuAction::ConvertLineEnding(eol));
-                                ui.close_menu();
-                            }
+                        if let Some(eol) =
+                            show_line_ending_picker(ui, state.line_ending, state.line_ending_mixed, true)
+                        {
+                            action = Some(MenuAction::ConvertLineEnding(eol));
+                            ui.close_menu();
                         }
                     });
                 });
@@ -305,4 +290,46 @@ pub fn show_menu_bar(ctx: &egui::Context, state: MenuBarState) -> Option<MenuAct
     });
 
     action
+}
+
+/// Renders the list of supported character encodings inside an open menu.
+/// Pass `current = Some(enc)` to prefix the active encoding with a checkmark.
+pub fn show_encoding_picker(
+    ui: &mut egui::Ui,
+    current: Option<TextEncoding>,
+) -> Option<TextEncoding> {
+    let mut selected = None;
+    for enc in TextEncoding::ALL {
+        let label = match current {
+            Some(active) if active == enc => format!("✓ {}", enc.label()),
+            Some(_) => format!("   {}", enc.label()),
+            None => enc.label().to_owned(),
+        };
+        if ui.button(label).clicked() {
+            selected = Some(enc);
+        }
+    }
+    selected
+}
+
+/// Renders the list of supported line endings inside an open menu.
+pub fn show_line_ending_picker(
+    ui: &mut egui::Ui,
+    current: LineEndingKind,
+    mixed: bool,
+    enabled: bool,
+) -> Option<LineEndingKind> {
+    let mut selected = None;
+    for eol in LineEndingKind::ALL {
+        let is_current = !mixed && current == eol;
+        let label = if is_current {
+            format!("✓ {}", eol.menu_label())
+        } else {
+            format!("   {}", eol.menu_label())
+        };
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            selected = Some(eol);
+        }
+    }
+    selected
 }

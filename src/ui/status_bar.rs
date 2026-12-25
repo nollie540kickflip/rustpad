@@ -2,6 +2,7 @@ use eframe::egui;
 
 use crate::editor::document::{Document, ViewMode};
 use crate::editor::encoding::{LineEndingKind, TextEncoding};
+use crate::ui::menu_bar::{show_encoding_picker, show_line_ending_picker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusBarAction {
@@ -85,10 +86,10 @@ pub fn show_status_bar(
                 }
 
                 if doc.view_mode == ViewMode::Text
-                    && (doc.language == "md" || doc.markdown_preview)
+                    && (doc.language == "md" || doc.markdown.enabled)
                 {
                     ui.separator();
-                    let preview_label = if doc.markdown_preview {
+                    let preview_label = if doc.markdown.enabled {
                         egui::RichText::new("👁 プレビュー ON").small().strong()
                     } else {
                         egui::RichText::new("👁 プレビュー").small()
@@ -107,16 +108,9 @@ pub fn show_status_bar(
                     egui::RichText::new(doc.encoding.label()).small(),
                     |ui| {
                         ui.label(egui::RichText::new("文字コードを変換（保存時に適用）").small().strong());
-                        for enc in TextEncoding::ALL {
-                            let label = if doc.encoding == enc {
-                                format!("✓ {}", enc.label())
-                            } else {
-                                format!("   {}", enc.label())
-                            };
-                            if ui.button(label).clicked() {
-                                action = Some(StatusBarAction::SetEncoding(enc));
-                                ui.close_menu();
-                            }
+                        if let Some(enc) = show_encoding_picker(ui, Some(doc.encoding)) {
+                            action = Some(StatusBarAction::SetEncoding(enc));
+                            ui.close_menu();
                         }
                         if doc.path.is_some() {
                             ui.separator();
@@ -125,11 +119,9 @@ pub fn show_status_bar(
                                     .small()
                                     .strong(),
                             );
-                            for enc in TextEncoding::ALL {
-                                if ui.button(enc.label()).clicked() {
-                                    action = Some(StatusBarAction::ReopenWithEncoding(enc));
-                                    ui.close_menu();
-                                }
+                            if let Some(enc) = show_encoding_picker(ui, None) {
+                                action = Some(StatusBarAction::ReopenWithEncoding(enc));
+                                ui.close_menu();
                             }
                         }
                     },
@@ -147,24 +139,18 @@ pub fn show_status_bar(
                 let eol_menu = ui.menu_button(egui::RichText::new(eol_text).small(), |ui| {
                     ui.label(egui::RichText::new("改行コードを変換").small().strong());
                     let editable = doc.view_mode != ViewMode::LargeFile;
-                    for eol in LineEndingKind::ALL {
-                        let is_current = !doc.line_ending_mixed && doc.line_ending == eol;
-                        let label = if is_current {
-                            format!("✓ {}", eol.menu_label())
-                        } else {
-                            format!("   {}", eol.menu_label())
-                        };
-                        if ui.add_enabled(editable, egui::Button::new(label)).clicked() {
-                            action = Some(StatusBarAction::ConvertLineEnding(eol));
-                            ui.close_menu();
-                        }
+                    if let Some(eol) =
+                        show_line_ending_picker(ui, doc.line_ending, doc.line_ending_mixed, editable)
+                    {
+                        action = Some(StatusBarAction::ConvertLineEnding(eol));
+                        ui.close_menu();
                     }
                 });
                 eol_menu.response.on_hover_text("改行コードを変換 (LF / CRLF / CR)");
 
                 ui.separator();
                 let lang_text = if doc.view_mode == ViewMode::Table {
-                    doc.table_delimiter.label()
+                    doc.table.delimiter.label()
                 } else {
                     doc.language_label()
                 };
@@ -195,18 +181,18 @@ pub fn show_status_bar(
                                     .strong(),
                             );
                         }
-                        if let Some((r, c)) = doc.active_cell {
+                        if let Some((r, c)) = doc.table.active_cell {
                             ui.separator();
                             ui.label(
                                 egui::RichText::new(format!("セル ({}, {})", r + 1, c + 1)).small(),
                             );
                         }
-                        if !doc.selected_columns.is_empty() {
+                        if !doc.table.selected_columns.is_empty() {
                             ui.separator();
                             ui.label(
                                 egui::RichText::new(format!(
                                     "選択列: {} 列",
-                                    doc.selected_columns.len()
+                                    doc.table.selected_columns.len()
                                 ))
                                 .small()
                                 .strong(),
@@ -247,7 +233,7 @@ pub fn show_status_bar(
                             ))
                             .small(),
                         );
-                        if let Some(line_idx) = doc.selected_log_line {
+                        if let Some(line_idx) = doc.large_file.selected_line {
                             ui.separator();
                             ui.label(
                                 egui::RichText::new(format!("選択行 {}", line_idx + 1)).small(),

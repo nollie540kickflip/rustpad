@@ -62,10 +62,12 @@ pub fn parse_markdown(input: &str) -> Vec<MarkdownBlock> {
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
-    parse_blocks(&lines)
+    parse_blocks(&lines, 0)
 }
 
-fn parse_blocks(lines: &[&str]) -> Vec<MarkdownBlock> {
+const MAX_BLOCKQUOTE_DEPTH: usize = 32;
+
+fn parse_blocks(lines: &[&str], depth: usize) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut i = 0usize;
 
@@ -121,7 +123,7 @@ fn parse_blocks(lines: &[&str]) -> Vec<MarkdownBlock> {
         }
 
         // Blockquote (> ...)
-        if trimmed.starts_with('>') {
+        if trimmed.starts_with('>') && depth < MAX_BLOCKQUOTE_DEPTH {
             let mut quote_lines = Vec::new();
             while i < lines.len() {
                 let t = lines[i].trim_start();
@@ -132,7 +134,7 @@ fn parse_blocks(lines: &[&str]) -> Vec<MarkdownBlock> {
                     break;
                 }
             }
-            let inner = parse_blocks(&quote_lines);
+            let inner = parse_blocks(&quote_lines, depth + 1);
             blocks.push(MarkdownBlock::BlockQuote(inner));
             continue;
         }
@@ -186,21 +188,10 @@ fn parse_blocks(lines: &[&str]) -> Vec<MarkdownBlock> {
         let mut para_lines = vec![trimmed];
         i += 1;
         while i < lines.len() {
-            let next = lines[i];
-            let next_trimmed = next.trim();
-            if next_trimmed.is_empty()
-                || parse_fence_open(next_trimmed).is_some()
-                || parse_heading(next_trimmed).is_some()
-                || is_thematic_break(next_trimmed)
-                || next_trimmed.starts_with('>')
-                || parse_list_item(next).is_some()
-                || (i + 1 < lines.len()
-                    && next.contains('|')
-                    && parse_table_separator(lines[i + 1]).is_some())
-            {
+            if starts_new_block(lines, i, depth) {
                 break;
             }
-            para_lines.push(next_trimmed);
+            para_lines.push(lines[i].trim());
             i += 1;
         }
         let joined = para_lines.join(" ");
@@ -208,6 +199,20 @@ fn parse_blocks(lines: &[&str]) -> Vec<MarkdownBlock> {
     }
 
     blocks
+}
+
+fn starts_new_block(lines: &[&str], index: usize, depth: usize) -> bool {
+    let line = lines[index];
+    let trimmed = line.trim();
+    trimmed.is_empty()
+        || parse_fence_open(trimmed).is_some()
+        || parse_heading(trimmed).is_some()
+        || is_thematic_break(trimmed)
+        || (trimmed.starts_with('>') && depth < MAX_BLOCKQUOTE_DEPTH)
+        || parse_list_item(line).is_some()
+        || (index + 1 < lines.len()
+            && line.contains('|')
+            && parse_table_separator(lines[index + 1]).is_some())
 }
 
 fn parse_fence_open(trimmed: &str) -> Option<(char, usize, String)> {

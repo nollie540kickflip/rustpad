@@ -25,6 +25,47 @@ pub struct SaveOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub struct TableViewState {
+    pub delimiter: Delimiter,
+    pub has_header: bool,
+    pub cache: Option<TableData>,
+    pub filter: TableFilterState,
+    filtered_rows_cache: Option<Vec<usize>>,
+    pub active_cell: Option<(usize, usize)>,
+    pub selected_columns: Vec<usize>,
+    pub column_selection_anchor: Option<usize>,
+}
+
+impl TableViewState {
+    pub fn new(delimiter: Delimiter) -> Self {
+        Self {
+            delimiter,
+            has_header: true,
+            cache: None,
+            filter: TableFilterState::default(),
+            filtered_rows_cache: None,
+            active_cell: None,
+            selected_columns: Vec::new(),
+            column_selection_anchor: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MarkdownPreviewState {
+    pub enabled: bool,
+    pub cache: Option<Vec<MarkdownBlock>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LargeFileViewState {
+    pub line_index: Option<LineIndex>,
+    pub log_filter: LogFilterState,
+    pub selected_line: Option<usize>,
+    pub pending_scroll_to_line: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Document {
     pub id: u64,
     pub path: Option<PathBuf>,
@@ -39,21 +80,11 @@ pub struct Document {
     pub language: String,
     pub cursor_char_index: usize,
     pub view_mode: ViewMode,
-    pub table_delimiter: Delimiter,
-    pub table_has_header: bool,
-    pub table_cache: Option<TableData>,
-    pub table_filter: TableFilterState,
-    pub active_cell: Option<(usize, usize)>,
-    pub selected_columns: Vec<usize>,
-    pub column_selection_anchor: Option<usize>,
     pub rect_selection: Option<RectSelection>,
     pub rect_dragging: bool,
-    pub markdown_preview: bool,
-    pub markdown_cache: Option<Vec<MarkdownBlock>>,
-    pub line_index_cache: Option<LineIndex>,
-    pub log_filter: LogFilterState,
-    pub selected_log_line: Option<usize>,
-    pub pending_scroll_to_line: Option<usize>,
+    pub table: TableViewState,
+    pub markdown: MarkdownPreviewState,
+    pub large_file: LargeFileViewState,
 }
 
 impl Document {
@@ -72,21 +103,11 @@ impl Document {
             language: "txt".to_owned(),
             cursor_char_index: 0,
             view_mode: ViewMode::Text,
-            table_delimiter: Delimiter::Comma,
-            table_has_header: true,
-            table_cache: None,
-            table_filter: TableFilterState::default(),
-            active_cell: None,
-            selected_columns: Vec::new(),
-            column_selection_anchor: None,
             rect_selection: None,
             rect_dragging: false,
-            markdown_preview: false,
-            markdown_cache: None,
-            line_index_cache: None,
-            log_filter: LogFilterState::default(),
-            selected_log_line: None,
-            pending_scroll_to_line: None,
+            table: TableViewState::new(Delimiter::Comma),
+            markdown: MarkdownPreviewState::default(),
+            large_file: LargeFileViewState::default(),
         }
     }
 
@@ -169,21 +190,17 @@ impl Document {
             language,
             cursor_char_index: 0,
             view_mode,
-            table_delimiter,
-            table_has_header: true,
-            table_cache: None,
-            table_filter: TableFilterState::default(),
-            active_cell: None,
-            selected_columns: Vec::new(),
-            column_selection_anchor: None,
             rect_selection: None,
             rect_dragging: false,
-            markdown_preview,
-            markdown_cache: None,
-            line_index_cache,
-            log_filter: LogFilterState::default(),
-            selected_log_line: None,
-            pending_scroll_to_line: None,
+            table: TableViewState::new(table_delimiter),
+            markdown: MarkdownPreviewState {
+                enabled: markdown_preview,
+                cache: None,
+            },
+            large_file: LargeFileViewState {
+                line_index: line_index_cache,
+                ..LargeFileViewState::default()
+            },
         }
     }
 
@@ -218,9 +235,10 @@ impl Document {
         fs::write(&path, &bytes)?;
         self.language = detect_language(Some(&path));
         if let Some(delim) = Delimiter::from_language(&self.language) {
-            if self.table_delimiter != delim {
-                self.table_delimiter = delim;
-                self.table_cache = None;
+            if self.table.delimiter != delim {
+                self.table.delimiter = delim;
+                self.table.cache = None;
+                self.table.filtered_rows_cache = None;
             }
         }
         self.path = Some(path.clone());
@@ -289,12 +307,13 @@ impl Document {
         self.content = convert_line_endings(&self.content, target);
         self.line_ending = target;
         self.line_ending_mixed = false;
-        self.table_cache = None;
-        self.markdown_cache = None;
-        self.line_index_cache = None;
+        self.table.cache = None;
+        self.table.filtered_rows_cache = None;
+        self.markdown.cache = None;
+        self.large_file.line_index = None;
         self.cached_line_count = count_lines(&self.content);
         self.clear_rect_selection();
-        self.active_cell = None;
+        self.table.active_cell = None;
         true
     }
 
@@ -316,55 +335,65 @@ impl Document {
 
     pub fn ensure_table_cache(&mut self) -> &mut TableData {
         if self
-            .table_cache
+            .table
+            .cache
             .as_ref()
-            .is_some_and(|cache| cache.delimiter != self.table_delimiter)
+            .is_some_and(|cache| cache.delimiter != self.table.delimiter)
         {
-            self.table_cache = None;
+            self.table.cache = None;
         }
         let content = &self.content;
-        let delimiter = self.table_delimiter;
-        self.table_cache
+        let delimiter = self.table.delimiter;
+        self.table
+            .cache
             .get_or_insert_with(|| TableData::parse(content, delimiter))
     }
 
     pub fn sync_content_from_table(&mut self) {
-        if let Some(table) = &self.table_cache {
+        if let Some(table) = &self.table.cache {
             self.content = table.serialize();
-            self.markdown_cache = None;
-            self.line_index_cache = None;
+            self.table.filtered_rows_cache = None;
+            self.markdown.cache = None;
+            self.large_file.line_index = None;
             self.cached_line_count = count_lines(&self.content);
         }
     }
 
     pub fn ensure_markdown_cache(&mut self) -> &[MarkdownBlock] {
         let content = &self.content;
-        self.markdown_cache
+        self.markdown
+            .cache
             .get_or_insert_with(|| parse_markdown(content))
             .as_slice()
     }
 
     pub fn invalidate_content_caches(&mut self) {
-        self.table_cache = None;
-        self.markdown_cache = None;
-        self.line_index_cache = None;
+        self.table.cache = None;
+        self.table.filtered_rows_cache = None;
+        self.markdown.cache = None;
+        self.large_file.line_index = None;
         self.cached_line_count = count_lines(&self.content);
         let (le, mixed) = detect_line_ending(&self.content);
         self.line_ending = le;
         self.line_ending_mixed = mixed;
     }
 
+    pub fn invalidate_table_filter_cache(&mut self) {
+        self.table.filtered_rows_cache = None;
+    }
+
     pub fn ensure_line_index(&mut self) -> &LineIndex {
         let content = &self.content;
         let index = self
-            .line_index_cache
+            .large_file
+            .line_index
             .get_or_insert_with(|| LineIndex::build(content));
         self.cached_line_count = index.line_count();
         index
     }
 
     pub fn toggle_markdown_preview(&mut self) {
-        self.markdown_preview = !self.markdown_preview;
+        self.markdown.enabled = !self.markdown.enabled;
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
@@ -399,39 +428,39 @@ impl Document {
     }
 
     pub fn clear_column_selection(&mut self) {
-        self.selected_columns.clear();
-        self.column_selection_anchor = None;
+        self.table.selected_columns.clear();
+        self.table.column_selection_anchor = None;
     }
 
     pub fn select_column_single(&mut self, col: usize) {
-        self.selected_columns.clear();
-        self.selected_columns.push(col);
-        self.column_selection_anchor = Some(col);
+        self.table.selected_columns.clear();
+        self.table.selected_columns.push(col);
+        self.table.column_selection_anchor = Some(col);
     }
 
     pub fn select_column_range(&mut self, col: usize) {
-        let anchor = self.column_selection_anchor.unwrap_or(col);
+        let anchor = self.table.column_selection_anchor.unwrap_or(col);
         let start = anchor.min(col);
         let end = anchor.max(col);
-        self.selected_columns = (start..=end).collect();
-        self.column_selection_anchor = Some(anchor);
+        self.table.selected_columns = (start..=end).collect();
+        self.table.column_selection_anchor = Some(anchor);
     }
 
     pub fn toggle_column_selection(&mut self, col: usize) {
-        if let Some(pos) = self.selected_columns.iter().position(|&c| c == col) {
-            self.selected_columns.remove(pos);
+        if let Some(pos) = self.table.selected_columns.iter().position(|&c| c == col) {
+            self.table.selected_columns.remove(pos);
         } else {
-            self.selected_columns.push(col);
-            self.selected_columns.sort_unstable();
+            self.table.selected_columns.push(col);
+            self.table.selected_columns.sort_unstable();
         }
-        self.column_selection_anchor = Some(col);
+        self.table.column_selection_anchor = Some(col);
     }
 
     pub fn clamp_column_selection(&mut self, max_cols: usize) {
-        self.selected_columns.retain(|&c| c < max_cols);
-        if let Some(anchor) = self.column_selection_anchor {
+        self.table.selected_columns.retain(|&c| c < max_cols);
+        if let Some(anchor) = self.table.column_selection_anchor {
             if anchor >= max_cols {
-                self.column_selection_anchor = self.selected_columns.last().copied();
+                self.table.column_selection_anchor = self.table.selected_columns.last().copied();
             }
         }
     }
@@ -445,11 +474,12 @@ impl Document {
     }
 
     pub fn set_table_delimiter(&mut self, delimiter: Delimiter) {
-        if self.table_delimiter != delimiter {
-            self.table_delimiter = delimiter;
-            self.table_cache = None;
-            self.table_filter.clear_all();
-            self.active_cell = None;
+        if self.table.delimiter != delimiter {
+            self.table.delimiter = delimiter;
+            self.table.cache = None;
+            self.table.filter.clear_all();
+            self.table.filtered_rows_cache = None;
+            self.table.active_cell = None;
             self.clear_column_selection();
         }
     }
@@ -465,17 +495,17 @@ impl Document {
             self.saved_content_synced = true;
         }
 
-        let mut table = match self.table_cache.take() {
+        let mut table = match self.table.cache.take() {
             Some(cached) if cached.delimiter == from => cached,
             _ => TableData::parse(&self.content, from),
         };
         table.delimiter = to;
 
-        self.table_delimiter = to;
+        self.table.delimiter = to;
         self.language = to.extension().to_owned();
-        self.table_cache = Some(table);
+        self.table.cache = Some(table);
         self.sync_content_from_table();
-        self.active_cell = None;
+        self.table.active_cell = None;
         self.clear_rect_selection();
         self.clear_column_selection();
         true
@@ -483,7 +513,7 @@ impl Document {
 
     /// Produces converted CSV/TSV text without modifying the document.
     pub fn export_converted_text(&self, from: Delimiter, to: Delimiter) -> String {
-        if let Some(cached) = self.table_cache.as_ref().filter(|t| t.delimiter == from) {
+        if let Some(cached) = self.table.cache.as_ref().filter(|t| t.delimiter == from) {
             cached.serialize_with_delimiter(to)
         } else {
             convert_text(&self.content, from, to)
@@ -491,22 +521,45 @@ impl Document {
     }
 
     pub fn table_dimensions(&self) -> Option<(usize, usize)> {
-        self.table_cache
+        self.table
+            .cache
             .as_ref()
             .map(|t| (t.rows.len(), t.column_count))
     }
 
-    /// Returns `(matched_body_rows, total_body_rows)` when column filters are active.
-    pub fn table_filtered_body_count(&self) -> Option<(usize, usize)> {
-        if !self.table_filter.has_active_filters() {
+    /// Ensures the cached list of filtered body row indices is up to date.
+    /// Returns `None` when no column filters are active.
+    pub fn ensure_table_filtered_rows(&mut self) -> Option<&[usize]> {
+        if !self.table.filter.has_active_filters() {
+            self.table.filtered_rows_cache = None;
             return None;
         }
-        let table = self.table_cache.as_ref()?;
-        let start_row = usize::from(self.table_has_header && !table.rows.is_empty());
+        if self.table.filtered_rows_cache.is_none() {
+            self.ensure_table_cache();
+            if let Some(table) = self.table.cache.as_ref() {
+                let start_row = usize::from(self.table.has_header && !table.rows.is_empty());
+                self.table.filtered_rows_cache =
+                    Some(table.filtered_row_indices(start_row, &self.table.filter));
+            }
+        }
+        self.table.filtered_rows_cache.as_deref()
+    }
+
+    /// Returns `(matched_body_rows, total_body_rows)` when column filters are active.
+    pub fn table_filtered_body_count(&self) -> Option<(usize, usize)> {
+        if !self.table.filter.has_active_filters() {
+            return None;
+        }
+        let table = self.table.cache.as_ref()?;
+        let start_row = usize::from(self.table.has_header && !table.rows.is_empty());
         let total = table.rows.len().saturating_sub(start_row);
-        let matched = table
-            .filtered_row_indices(start_row, &self.table_filter)
-            .len();
+        let matched = if let Some(cached) = self.table.filtered_rows_cache.as_ref() {
+            cached.len()
+        } else {
+            table
+                .filtered_row_indices(start_row, &self.table.filter)
+                .len()
+        };
         Some((matched, total))
     }
 }
@@ -716,8 +769,8 @@ mod tests {
             "a,b\n1,2\n".to_owned(),
         );
         assert_eq!(csv_doc.view_mode, ViewMode::Table);
-        assert_eq!(csv_doc.table_delimiter, Delimiter::Comma);
-        assert!(csv_doc.table_has_header);
+        assert_eq!(csv_doc.table.delimiter, Delimiter::Comma);
+        assert!(csv_doc.table.has_header);
         assert!(!csv_doc.is_dirty());
 
         let tsv_doc = Document::from_parts(
@@ -726,7 +779,7 @@ mod tests {
             "a\tb\n1\t2\n".to_owned(),
         );
         assert_eq!(tsv_doc.view_mode, ViewMode::Table);
-        assert_eq!(tsv_doc.table_delimiter, Delimiter::Tab);
+        assert_eq!(tsv_doc.table.delimiter, Delimiter::Tab);
         assert!(!tsv_doc.is_dirty());
 
         let txt_doc = Document::from_parts(
@@ -760,16 +813,16 @@ mod tests {
             "a,b,c,d\n1,2,3,4".to_owned(),
         );
         doc.select_column_single(1);
-        assert_eq!(doc.selected_columns, vec![1]);
+        assert_eq!(doc.table.selected_columns, vec![1]);
 
         doc.select_column_range(3);
-        assert_eq!(doc.selected_columns, vec![1, 2, 3]);
+        assert_eq!(doc.table.selected_columns, vec![1, 2, 3]);
 
         doc.toggle_column_selection(2);
-        assert_eq!(doc.selected_columns, vec![1, 3]);
+        assert_eq!(doc.table.selected_columns, vec![1, 3]);
 
         doc.clamp_column_selection(2);
-        assert_eq!(doc.selected_columns, vec![1]);
+        assert_eq!(doc.table.selected_columns, vec![1]);
     }
 
     #[test]
@@ -779,7 +832,7 @@ mod tests {
             Some(PathBuf::from("README.md")),
             "# Hello".to_owned(),
         );
-        assert!(md_doc.markdown_preview);
+        assert!(md_doc.markdown.enabled);
         assert_eq!(md_doc.view_mode, ViewMode::Text);
 
         let rs_doc = Document::from_parts(
@@ -787,7 +840,7 @@ mod tests {
             Some(PathBuf::from("main.rs")),
             "fn main() {}".to_owned(),
         );
-        assert!(!rs_doc.markdown_preview);
+        assert!(!rs_doc.markdown.enabled);
     }
 
     #[test]
@@ -852,11 +905,11 @@ mod tests {
             Some(PathBuf::from("data.csv")),
             "name,note\nAlice,\"a,b\"\n".to_owned(),
         );
-        assert_eq!(doc.table_delimiter, Delimiter::Comma);
+        assert_eq!(doc.table.delimiter, Delimiter::Comma);
         assert!(!doc.is_dirty());
 
         assert!(doc.convert_delimiter_in_place(Delimiter::Comma, Delimiter::Tab));
-        assert_eq!(doc.table_delimiter, Delimiter::Tab);
+        assert_eq!(doc.table.delimiter, Delimiter::Tab);
         assert_eq!(doc.language, "tsv");
         assert_eq!(doc.content, "name\tnote\nAlice\ta,b\n");
         assert!(doc.is_dirty());
@@ -864,7 +917,7 @@ mod tests {
 
         // Converting back to CSV restores the original content
         assert!(doc.convert_delimiter_in_place(Delimiter::Tab, Delimiter::Comma));
-        assert_eq!(doc.table_delimiter, Delimiter::Comma);
+        assert_eq!(doc.table.delimiter, Delimiter::Comma);
         assert_eq!(doc.language, "csv");
         assert_eq!(doc.content, "name,note\nAlice,\"a,b\"\n");
         assert!(!doc.is_dirty());
@@ -916,17 +969,17 @@ mod tests {
         doc.ensure_table_cache();
         assert_eq!(doc.table_filtered_body_count(), None);
 
-        doc.table_filter.ensure_len(2);
-        doc.table_filter.columns[1].query = "admin".to_owned();
+        doc.table.filter.ensure_len(2);
+        doc.table.filter.columns[1].query = "admin".to_owned();
         assert_eq!(doc.table_filtered_body_count(), Some((2, 3)));
 
         // Disabling header includes row 0 in total body count
-        doc.table_has_header = false;
+        doc.table.has_header = false;
         assert_eq!(doc.table_filtered_body_count(), Some((2, 4)));
 
         // Changing delimiter clears active column filters
         doc.set_table_delimiter(Delimiter::Tab);
-        assert!(!doc.table_filter.has_active_filters());
+        assert!(!doc.table.filter.has_active_filters());
     }
 
     #[test]
