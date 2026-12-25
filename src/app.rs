@@ -1,10 +1,12 @@
+use std::fs;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rfd::FileDialog;
 
-use crate::editor::document::{TabManager, ViewMode};
+use crate::editor::document::{suggested_export_file_name, TabManager, ViewMode};
 use crate::editor::search::SearchState;
+use crate::editor::table::Delimiter;
 use crate::ui::editor_view::show_editor_view;
 use crate::ui::large_file_view::show_large_file_view;
 use crate::ui::markdown_preview::show_markdown_preview;
@@ -144,6 +146,57 @@ impl EditorApp {
         }
     }
 
+    fn convert_active_tab(&mut self, from: Delimiter, to: Delimiter) {
+        let doc = self.tabs.active_doc_mut();
+        if doc.view_mode == ViewMode::LargeFile {
+            self.set_status(
+                "大規模ファイル高速モードは編集できません（ファイルメニューの変換保存を利用してください）",
+            );
+            return;
+        }
+        if doc.convert_delimiter_in_place(from, to) {
+            self.refresh_search_if_open();
+            self.set_status(format!(
+                "{} → {} に変換しました",
+                from.format_name(),
+                to.format_name()
+            ));
+        }
+    }
+
+    fn export_tab_as_delimiter(&mut self, index: usize, from: Delimiter, to: Delimiter) {
+        if index >= self.tabs.tabs.len() {
+            return;
+        }
+        let doc = &self.tabs.tabs[index];
+        let suggested = suggested_export_file_name(doc.path.as_deref(), to);
+        let mut dialog = FileDialog::new()
+            .set_file_name(&suggested)
+            .add_filter(to.format_name(), &[to.extension()])
+            .add_filter("すべてのファイル", &["*"]);
+        if let Some(parent) = doc.path.as_deref().and_then(|p| p.parent()) {
+            if !parent.as_os_str().is_empty() {
+                dialog = dialog.set_directory(parent);
+            }
+        }
+
+        if let Some(path) = dialog.save_file() {
+            let converted = self.tabs.tabs[index].export_converted_text(from, to);
+            match fs::write(&path, converted) {
+                Ok(()) => {
+                    self.set_status(format!(
+                        "{} に変換して保存しました: {}",
+                        to.format_name(),
+                        path.display()
+                    ));
+                }
+                Err(err) => {
+                    self.set_status(format!("変換保存エラー: {}", err));
+                }
+            }
+        }
+    }
+
     fn request_close_tab(&mut self, index: usize) {
         if index >= self.tabs.tabs.len() {
             return;
@@ -171,6 +224,14 @@ impl EditorApp {
                 let idx = self.tabs.active;
                 self.save_tab_as(idx);
             }
+            MenuAction::ExportCsvToTsv => {
+                let idx = self.tabs.active;
+                self.export_tab_as_delimiter(idx, Delimiter::Comma, Delimiter::Tab);
+            }
+            MenuAction::ExportTsvToCsv => {
+                let idx = self.tabs.active;
+                self.export_tab_as_delimiter(idx, Delimiter::Tab, Delimiter::Comma);
+            }
             MenuAction::CloseActiveTab => {
                 let idx = self.tabs.active;
                 self.request_close_tab(idx);
@@ -193,6 +254,12 @@ impl EditorApp {
             MenuAction::Replace => {
                 self.search.open_replace();
                 self.refresh_search_if_open();
+            }
+            MenuAction::ConvertCsvToTsv => {
+                self.convert_active_tab(Delimiter::Comma, Delimiter::Tab);
+            }
+            MenuAction::ConvertTsvToCsv => {
+                self.convert_active_tab(Delimiter::Tab, Delimiter::Comma);
             }
             MenuAction::ZoomIn => {
                 self.font_size = (self.font_size + 1.0).min(MAX_FONT_SIZE);
@@ -428,6 +495,7 @@ impl eframe::App for EditorApp {
         }
 
         let mut view_status_msg: Option<String> = None;
+        let mut pending_export: Option<(Delimiter, Delimiter)> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0))
             .show(ctx, |ui| {
@@ -457,6 +525,7 @@ impl eframe::App for EditorApp {
                             self.dark_mode,
                         );
                         view_status_msg = outcome.status_message;
+                        pending_export = outcome.export_request;
                         outcome.changed
                     }
                     ViewMode::LargeFile => {
@@ -477,6 +546,10 @@ impl eframe::App for EditorApp {
             });
         if let Some(msg) = view_status_msg {
             self.set_status(msg);
+        }
+        if let Some((from, to)) = pending_export {
+            let idx = self.tabs.active;
+            self.export_tab_as_delimiter(idx, from, to);
         }
 
         self.update_window_title(ctx);

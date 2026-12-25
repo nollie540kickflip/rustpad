@@ -8,10 +8,14 @@ pub enum MenuAction {
     OpenFile,
     Save,
     SaveAs,
+    ExportCsvToTsv,
+    ExportTsvToCsv,
     CloseActiveTab,
     Quit,
     Find,
     Replace,
+    ConvertCsvToTsv,
+    ConvertTsvToCsv,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -140,6 +144,15 @@ pub fn show_menu_bar(
                     ui.close_menu();
                 }
                 ui.separator();
+                if ui.button("CSV → TSV として保存...").clicked() {
+                    action = Some(MenuAction::ExportCsvToTsv);
+                    ui.close_menu();
+                }
+                if ui.button("TSV → CSV として保存...").clicked() {
+                    action = Some(MenuAction::ExportTsvToCsv);
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("タブを閉じる (Ctrl+W)").clicked() {
                     action = Some(MenuAction::CloseActiveTab);
                     ui.close_menu();
@@ -157,6 +170,22 @@ pub fn show_menu_bar(
                 }
                 if ui.button("置換 (Ctrl+H)").clicked() {
                     action = Some(MenuAction::Replace);
+                    ui.close_menu();
+                }
+                ui.separator();
+                let editable = view_mode != ViewMode::LargeFile;
+                if ui
+                    .add_enabled(editable, egui::Button::new("CSV → TSV に変換（現在のタブ）"))
+                    .clicked()
+                {
+                    action = Some(MenuAction::ConvertCsvToTsv);
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(editable, egui::Button::new("TSV → CSV に変換（現在のタブ）"))
+                    .clicked()
+                {
+                    action = Some(MenuAction::ConvertTsvToCsv);
                     ui.close_menu();
                 }
             });

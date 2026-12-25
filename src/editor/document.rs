@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::editor::large_file::{is_large_content, LineIndex, LogFilterState};
 use crate::editor::markdown::{parse_markdown, MarkdownBlock};
 use crate::editor::rect_selection::RectSelection;
-use crate::editor::table::{Delimiter, TableData};
+use crate::editor::table::{convert_text, Delimiter, TableData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -344,6 +344,42 @@ impl Document {
         }
     }
 
+    /// Converts the document's content in-place from `from` delimiter format to `to`.
+    /// Returns `false` if the document is in read-only large-file mode or `from == to`.
+    pub fn convert_delimiter_in_place(&mut self, from: Delimiter, to: Delimiter) -> bool {
+        if self.view_mode == ViewMode::LargeFile || from == to {
+            return false;
+        }
+        if !self.saved_content_synced {
+            self.saved_content = self.content.clone();
+            self.saved_content_synced = true;
+        }
+
+        let mut table = match self.table_cache.take() {
+            Some(cached) if cached.delimiter == from => cached,
+            _ => TableData::parse(&self.content, from),
+        };
+        table.delimiter = to;
+
+        self.table_delimiter = to;
+        self.language = to.extension().to_owned();
+        self.table_cache = Some(table);
+        self.sync_content_from_table();
+        self.active_cell = None;
+        self.clear_rect_selection();
+        self.clear_column_selection();
+        true
+    }
+
+    /// Produces converted CSV/TSV text without modifying the document.
+    pub fn export_converted_text(&self, from: Delimiter, to: Delimiter) -> String {
+        if let Some(cached) = self.table_cache.as_ref().filter(|t| t.delimiter == from) {
+            cached.serialize_with_delimiter(to)
+        } else {
+            convert_text(&self.content, from, to)
+        }
+    }
+
     pub fn table_dimensions(&self) -> Option<(usize, usize)> {
         self.table_cache
             .as_ref()
@@ -498,6 +534,17 @@ pub fn language_display_name(ext: &str) -> &'static str {
         "log" => "Log",
         _ => "Plain Text",
     }
+}
+
+/// Builds a default file name with the target delimiter's extension (`.csv` / `.tsv`).
+pub fn suggested_export_file_name(path: Option<&Path>, target: Delimiter) -> String {
+    let ext = target.extension();
+    let stem = path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("untitled");
+    format!("{}.{}", stem, ext)
 }
 
 pub fn count_lines(text: &str) -> usize {
@@ -672,5 +719,66 @@ mod tests {
         tm.close_tab(0);
         assert_eq!(tm.tabs.len(), 1);
         assert!(!tm.has_any_dirty());
+    }
+
+    #[test]
+    fn convert_delimiter_in_place_should_update_content_delimiter_language_and_dirty_state() {
+        let mut doc = Document::from_parts(
+            1,
+            Some(PathBuf::from("data.csv")),
+            "name,note\nAlice,\"a,b\"\n".to_owned(),
+        );
+        assert_eq!(doc.table_delimiter, Delimiter::Comma);
+        assert!(!doc.is_dirty());
+
+        assert!(doc.convert_delimiter_in_place(Delimiter::Comma, Delimiter::Tab));
+        assert_eq!(doc.table_delimiter, Delimiter::Tab);
+        assert_eq!(doc.language, "tsv");
+        assert_eq!(doc.content, "name\tnote\nAlice\ta,b\n");
+        assert!(doc.is_dirty());
+        assert_eq!(doc.path, Some(PathBuf::from("data.csv")));
+
+        // Converting back to CSV restores the original content
+        assert!(doc.convert_delimiter_in_place(Delimiter::Tab, Delimiter::Comma));
+        assert_eq!(doc.table_delimiter, Delimiter::Comma);
+        assert_eq!(doc.language, "csv");
+        assert_eq!(doc.content, "name,note\nAlice,\"a,b\"\n");
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn large_file_should_reject_in_place_conversion_but_allow_export() {
+        let big = "a,b\n".repeat(25_000);
+        let mut doc = Document::from_parts(1, Some(PathBuf::from("big.csv")), big);
+        assert_eq!(doc.view_mode, ViewMode::LargeFile);
+
+        assert!(!doc.convert_delimiter_in_place(Delimiter::Comma, Delimiter::Tab));
+        let exported = doc.export_converted_text(Delimiter::Comma, Delimiter::Tab);
+        assert!(exported.starts_with("a\tb\n"));
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn suggested_export_file_name_should_replace_extension_or_default_to_untitled() {
+        assert_eq!(
+            suggested_export_file_name(Some(Path::new("/tmp/sales.csv")), Delimiter::Tab),
+            "sales.tsv"
+        );
+        assert_eq!(
+            suggested_export_file_name(Some(Path::new("items.tsv")), Delimiter::Comma),
+            "items.csv"
+        );
+        assert_eq!(
+            suggested_export_file_name(Some(Path::new("report.txt")), Delimiter::Tab),
+            "report.tsv"
+        );
+        assert_eq!(
+            suggested_export_file_name(None, Delimiter::Tab),
+            "untitled.tsv"
+        );
+        assert_eq!(
+            suggested_export_file_name(None, Delimiter::Comma),
+            "untitled.csv"
+        );
     }
 }

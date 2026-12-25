@@ -9,6 +9,7 @@ use crate::editor::table::{column_letter, logical_row_for_byte_offset, Delimiter
 pub struct TableViewOutcome {
     pub changed: bool,
     pub status_message: Option<String>,
+    pub export_request: Option<(Delimiter, Delimiter)>,
 }
 
 enum ColumnAction {
@@ -30,6 +31,7 @@ pub fn show_table_view(
 ) -> TableViewOutcome {
     let mut changed = false;
     let mut status_message: Option<String> = None;
+    let mut export_request: Option<(Delimiter, Delimiter)> = None;
     let mut add_row_clicked = false;
     let mut add_col_clicked = false;
     let mut pending_col_action = handle_column_keyboard_events(ui.ctx(), doc);
@@ -68,6 +70,36 @@ pub fn show_table_view(
                     .clicked()
                 {
                     doc.set_table_delimiter(Delimiter::Tab);
+                }
+
+                ui.separator();
+                let current_delim = doc.table_delimiter;
+                let target_delim = current_delim.opposite();
+                if ui
+                    .button(format!("⇄ {}へ変換", target_delim.format_name()))
+                    .on_hover_text(format!(
+                        "現在のタブの内容を {} 形式へ変換（区切り文字とクォートを再整形）",
+                        target_delim.format_name()
+                    ))
+                    .clicked()
+                    && doc.convert_delimiter_in_place(current_delim, target_delim)
+                {
+                    changed = true;
+                    status_message = Some(format!(
+                        "{} → {} に変換しました",
+                        current_delim.format_name(),
+                        target_delim.format_name()
+                    ));
+                }
+                if ui
+                    .button(format!("💾 {}として保存...", target_delim.format_name()))
+                    .on_hover_text(format!(
+                        "現在のタブを変更せず、{} ファイルとして書き出し",
+                        target_delim.format_name()
+                    ))
+                    .clicked()
+                {
+                    export_request = Some((current_delim, target_delim));
                 }
 
                 ui.separator();
@@ -144,8 +176,9 @@ pub fn show_table_view(
     // If the user just clicked "テキスト表示へ", skip rendering the table this frame.
     if doc.view_mode != ViewMode::Table {
         return TableViewOutcome {
-            changed: false,
-            status_message: None,
+            changed,
+            status_message,
+            export_request,
         };
     }
 
@@ -210,6 +243,7 @@ pub fn show_table_view(
         return TableViewOutcome {
             changed,
             status_message,
+            export_request,
         };
     }
 
@@ -536,6 +570,7 @@ pub fn show_table_view(
     TableViewOutcome {
         changed,
         status_message,
+        export_request,
     }
 }
 

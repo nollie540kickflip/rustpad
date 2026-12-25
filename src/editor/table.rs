@@ -27,6 +27,27 @@ impl Delimiter {
             _ => None,
         }
     }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Comma => Self::Tab,
+            Self::Tab => Self::Comma,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Comma => "csv",
+            Self::Tab => "tsv",
+        }
+    }
+
+    pub fn format_name(self) -> &'static str {
+        match self {
+            Self::Comma => "CSV",
+            Self::Tab => "TSV",
+        }
+    }
 }
 
 /// Line ending style preserved across parse/serialize round-trips.
@@ -155,12 +176,18 @@ impl TableData {
     /// Serializes the table back into CSV/TSV text using the stored delimiter,
     /// line ending, trailing newline, and BOM settings.
     pub fn serialize(&self) -> String {
+        self.serialize_with_delimiter(self.delimiter)
+    }
+
+    /// Serializes the table into CSV/TSV text using the specified delimiter while
+    /// preserving line ending, trailing newline, and BOM settings.
+    pub fn serialize_with_delimiter(&self, delimiter: Delimiter) -> String {
         let mut out = String::new();
         if self.has_bom {
             out.push('\u{FEFF}');
         }
 
-        let delim_char = self.delimiter.as_char();
+        let delim_char = delimiter.as_char();
         let newline = self.line_ending.as_str();
 
         for (row_idx, row) in self.rows.iter().enumerate() {
@@ -356,6 +383,12 @@ impl TableData {
         self.recompute_column_count();
         insert_cols
     }
+}
+
+/// Converts tabular text from one delimiter format (CSV/TSV) to another,
+/// re-quoting fields as needed while preserving line endings, trailing newline, and BOM.
+pub fn convert_text(input: &str, from: Delimiter, to: Delimiter) -> String {
+    TableData::parse(input, from).serialize_with_delimiter(to)
 }
 
 /// Converts a 0-based column index to spreadsheet-style letters (`0 -> "A"`, `26 -> "AA"`).
@@ -592,5 +625,38 @@ mod tests {
         assert_eq!(inserted, 1);
         assert_eq!(table.rows.len(), 3);
         assert_eq!(table.serialize(), "a,b\n1,2\n,3");
+    }
+
+    #[test]
+    fn convert_text_should_convert_between_csv_and_tsv_with_requoting() {
+        let csv = "name,note,desc\n\"Alice, Jr.\",\"say \"\"hi\"\"\",\"line1\nline2\"\nBob,\"a\tb\",plain\n";
+        let tsv = convert_text(csv, Delimiter::Comma, Delimiter::Tab);
+
+        assert_eq!(
+            tsv,
+            "name\tnote\tdesc\nAlice, Jr.\t\"say \"\"hi\"\"\"\t\"line1\nline2\"\nBob\t\"a\tb\"\tplain\n"
+        );
+
+        let round_trip = convert_text(&tsv, Delimiter::Tab, Delimiter::Comma);
+        assert_eq!(
+            round_trip,
+            "name,note,desc\n\"Alice, Jr.\",\"say \"\"hi\"\"\",\"line1\nline2\"\nBob,a\tb,plain\n"
+        );
+    }
+
+    #[test]
+    fn convert_text_should_preserve_bom_crlf_trailing_newline_and_japanese() {
+        let csv = "\u{FEFF}名前,備考\r\n山田,\"東京, 日本\"\r\n";
+        let tsv = convert_text(csv, Delimiter::Comma, Delimiter::Tab);
+        assert_eq!(tsv, "\u{FEFF}名前\t備考\r\n山田\t東京, 日本\r\n");
+
+        let back_to_csv = convert_text(&tsv, Delimiter::Tab, Delimiter::Comma);
+        assert_eq!(back_to_csv, csv);
+    }
+
+    #[test]
+    fn convert_text_should_handle_empty_input() {
+        assert_eq!(convert_text("", Delimiter::Comma, Delimiter::Tab), "");
+        assert_eq!(convert_text("", Delimiter::Tab, Delimiter::Comma), "");
     }
 }
