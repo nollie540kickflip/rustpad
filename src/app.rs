@@ -36,6 +36,7 @@ pub struct EditorApp {
     last_window_title: String,
     status_message: Option<(String, Instant)>,
     column_clipboard: Option<String>,
+    ime_composing: bool,
 }
 
 impl EditorApp {
@@ -61,6 +62,7 @@ impl EditorApp {
             last_window_title: String::new(),
             status_message: initial_status,
             column_clipboard: None,
+            ime_composing: false,
         }
     }
 
@@ -475,6 +477,11 @@ impl eframe::App for EditorApp {
             ctx.set_visuals(egui::Visuals::light());
         }
 
+        ctx.input_mut(|input| {
+            let events = std::mem::take(&mut input.events);
+            input.events = normalize_ime_events(events, &mut self.ime_composing);
+        });
+
         self.handle_dropped_files(ctx);
         self.handle_close_confirmation(ctx);
 
@@ -663,5 +670,80 @@ impl eframe::App for EditorApp {
         }
 
         self.update_window_title(ctx);
+    }
+}
+
+/// Converts standalone `ImeEvent::Commit` events (sent without an active preedit, such as
+/// fullwidth space `\u{3000}` or direct IME punctuation) into `Event::Text` so `egui 0.31`'s
+/// `TextEdit` does not drop them due to a stale `ime_cursor_range`.
+fn normalize_ime_events(events: Vec<egui::Event>, ime_composing: &mut bool) -> Vec<egui::Event> {
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            egui::Event::Ime(egui::ImeEvent::Preedit(ref text)) => {
+                *ime_composing = !text.is_empty();
+                out.push(event);
+            }
+            egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                *ime_composing = false;
+                out.push(event);
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                if *ime_composing {
+                    *ime_composing = false;
+                    out.push(egui::Event::Ime(egui::ImeEvent::Commit(text)));
+                } else if !text.is_empty() {
+                    out.push(egui::Event::Text(text));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_ime_events_should_convert_standalone_fullwidth_space_commit_to_text() {
+        let mut composing = false;
+        let events = vec![egui::Event::Ime(egui::ImeEvent::Commit("\u{3000}".to_owned()))];
+        let normalized = normalize_ime_events(events, &mut composing);
+
+        assert!(!composing);
+        assert_eq!(normalized, vec![egui::Event::Text("\u{3000}".to_owned())]);
+    }
+
+    #[test]
+    fn normalize_ime_events_should_preserve_preedit_commit_sequence() {
+        let mut composing = false;
+        let frame1 = normalize_ime_events(
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit("にほんご".to_owned()))],
+            &mut composing,
+        );
+        assert!(composing);
+        assert_eq!(
+            frame1,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit("にほんご".to_owned()))]
+        );
+
+        let frame2 = normalize_ime_events(
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("日本語".to_owned()))],
+            &mut composing,
+        );
+        assert!(!composing);
+        assert_eq!(
+            frame2,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("日本語".to_owned()))]
+        );
+
+        // Next standalone fullwidth space after commit is converted to Event::Text
+        let frame3 = normalize_ime_events(
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("\u{3000}".to_owned()))],
+            &mut composing,
+        );
+        assert_eq!(frame3, vec![egui::Event::Text("\u{3000}".to_owned())]);
     }
 }
