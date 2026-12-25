@@ -1,4 +1,7 @@
 use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -24,6 +27,24 @@ const MIN_FONT_SIZE: f32 = 10.0;
 const MAX_FONT_SIZE: f32 = 32.0;
 const STATUS_DURATION: Duration = Duration::from_secs(4);
 
+enum PendingDialogKind {
+    OpenFile,
+    SaveAs {
+        tab_index: usize,
+        close_after_save: bool,
+    },
+    ExportDelimiter {
+        tab_index: usize,
+        from: Delimiter,
+        to: Delimiter,
+    },
+}
+
+struct PendingFileDialog {
+    kind: PendingDialogKind,
+    rx: mpsc::Receiver<Option<PathBuf>>,
+}
+
 pub struct EditorApp {
     tabs: TabManager,
     search: SearchState,
@@ -37,6 +58,7 @@ pub struct EditorApp {
     status_message: Option<(String, Instant)>,
     column_clipboard: Option<String>,
     ime_composing: bool,
+    pending_file_dialog: Option<PendingFileDialog>,
 }
 
 impl EditorApp {
@@ -63,6 +85,7 @@ impl EditorApp {
             status_message: initial_status,
             column_clipboard: None,
             ime_composing: false,
+            pending_file_dialog: None,
         }
     }
 
@@ -86,20 +109,44 @@ impl EditorApp {
         }
     }
 
-    fn open_file_dialog(&mut self) {
-        if let Some(path) = FileDialog::new()
-            .add_filter(
-                "コード・テキスト",
-                &[
-                    "rs", "toml", "txt", "md", "log", "json", "yaml", "yml", "py", "js", "ts",
-                    "html", "css", "c", "cpp", "go", "csv", "tsv",
-                ],
-            )
-            .add_filter("CSV / TSV", &["csv", "tsv"])
-            .add_filter("すべてのファイル", &["*"])
-            .pick_file()
-        {
-            match self.tabs.open_file(path.clone()) {
+    fn spawn_file_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        kind: PendingDialogKind,
+        run_dialog: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    ) {
+        if self.pending_file_dialog.is_some() {
+            self.set_status("ファイルダイアログを開いています...");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let result = run_dialog();
+            let _ = tx.send(result);
+            ctx_clone.request_repaint();
+        });
+        self.pending_file_dialog = Some(PendingFileDialog { kind, rx });
+    }
+
+    fn poll_file_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_file_dialog.as_ref() else {
+            return;
+        };
+        let result = match pending.rx.try_recv() {
+            Ok(path_opt) => path_opt,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        let Some(pending) = self.pending_file_dialog.take() else {
+            return;
+        };
+        let Some(path) = result else {
+            return;
+        };
+
+        match pending.kind {
+            PendingDialogKind::OpenFile => match self.tabs.open_file(path.clone()) {
                 Ok(_) => {
                     self.set_status(format!("開きました: {}", path.display()));
                     self.refresh_search_if_open();
@@ -107,11 +154,97 @@ impl EditorApp {
                 Err(err) => {
                     self.set_status(format!("ファイルを開けません: {}", err));
                 }
+            },
+            PendingDialogKind::SaveAs {
+                tab_index,
+                close_after_save,
+            } => {
+                if tab_index >= self.tabs.tabs.len() {
+                    return;
+                }
+                let encoding = self.tabs.tabs[tab_index].encoding;
+                match self.tabs.tabs[tab_index].save_to_path(path) {
+                    Ok(outcome) => {
+                        if outcome.had_unmappable {
+                            self.set_status(format!(
+                                "保存しました（警告: {} で表現できない文字が置換されました）: {}",
+                                encoding.label(),
+                                outcome.path.display()
+                            ));
+                        } else {
+                            self.set_status(format!(
+                                "保存しました ({}): {}",
+                                encoding.label(),
+                                outcome.path.display()
+                            ));
+                        }
+                        if close_after_save {
+                            self.tabs.close_tab(tab_index);
+                            self.pending_close_tab = None;
+                            self.continue_pending_quit(ctx);
+                            self.refresh_search_if_open();
+                        }
+                    }
+                    Err(err) => {
+                        self.set_status(format!("保存エラー: {}", err));
+                    }
+                }
+            }
+            PendingDialogKind::ExportDelimiter {
+                tab_index,
+                from,
+                to,
+            } => {
+                if tab_index >= self.tabs.tabs.len() {
+                    return;
+                }
+                let doc = &self.tabs.tabs[tab_index];
+                let encoding = doc.encoding;
+                let converted = doc.export_converted_text(from, to);
+                let (bytes, had_unmappable) = encode_text(&converted, encoding);
+                match fs::write(&path, bytes) {
+                    Ok(()) => {
+                        if had_unmappable {
+                            self.set_status(format!(
+                                "{} に変換して保存しました（警告: {} で表現できない文字が置換されました）: {}",
+                                to.format_name(),
+                                encoding.label(),
+                                path.display()
+                            ));
+                        } else {
+                            self.set_status(format!(
+                                "{} に変換して保存しました ({}): {}",
+                                to.format_name(),
+                                encoding.label(),
+                                path.display()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        self.set_status(format!("変換保存エラー: {}", err));
+                    }
+                }
             }
         }
     }
 
-    fn save_tab(&mut self, index: usize) -> bool {
+    fn open_file_dialog(&mut self, ctx: &egui::Context) {
+        self.spawn_file_dialog(ctx, PendingDialogKind::OpenFile, || {
+            FileDialog::new()
+                .add_filter(
+                    "コード・テキスト",
+                    &[
+                        "rs", "toml", "txt", "md", "log", "json", "yaml", "yml", "py", "js", "ts",
+                        "html", "css", "c", "cpp", "go", "csv", "tsv",
+                    ],
+                )
+                .add_filter("CSV / TSV", &["csv", "tsv"])
+                .add_filter("すべてのファイル", &["*"])
+                .pick_file()
+        });
+    }
+
+    fn save_tab(&mut self, ctx: &egui::Context, index: usize, close_after_save: bool) -> bool {
         if index >= self.tabs.tabs.len() {
             return false;
         }
@@ -133,7 +266,10 @@ impl EditorApp {
                 }
                 true
             }
-            Ok(None) => self.save_tab_as(index),
+            Ok(None) => {
+                self.save_tab_as(ctx, index, close_after_save);
+                false
+            }
             Err(err) => {
                 self.set_status(format!("保存エラー: {}", err));
                 false
@@ -141,38 +277,31 @@ impl EditorApp {
         }
     }
 
-    fn save_tab_as(&mut self, index: usize) -> bool {
+    fn save_tab_as(&mut self, ctx: &egui::Context, index: usize, close_after_save: bool) {
         if index >= self.tabs.tabs.len() {
-            return false;
+            return;
         }
         let suggested = self.tabs.tabs[index].display_name();
-        let encoding = self.tabs.tabs[index].encoding;
-        if let Some(path) = FileDialog::new().set_file_name(&suggested).save_file() {
-            match self.tabs.tabs[index].save_to_path(path) {
-                Ok(outcome) => {
-                    if outcome.had_unmappable {
-                        self.set_status(format!(
-                            "保存しました（警告: {} で表現できない文字が置換されました）: {}",
-                            encoding.label(),
-                            outcome.path.display()
-                        ));
-                    } else {
-                        self.set_status(format!(
-                            "保存しました ({}): {}",
-                            encoding.label(),
-                            outcome.path.display()
-                        ));
-                    }
-                    true
+        let parent_dir = self.tabs.tabs[index]
+            .path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from);
+        self.spawn_file_dialog(
+            ctx,
+            PendingDialogKind::SaveAs {
+                tab_index: index,
+                close_after_save,
+            },
+            move || {
+                let mut dialog = FileDialog::new().set_file_name(&suggested);
+                if let Some(dir) = parent_dir {
+                    dialog = dialog.set_directory(dir);
                 }
-                Err(err) => {
-                    self.set_status(format!("保存エラー: {}", err));
-                    false
-                }
-            }
-        } else {
-            false
-        }
+                dialog.save_file()
+            },
+        );
     }
 
     fn set_active_encoding(&mut self, encoding: TextEncoding) {
@@ -242,50 +371,45 @@ impl EditorApp {
         }
     }
 
-    fn export_tab_as_delimiter(&mut self, index: usize, from: Delimiter, to: Delimiter) {
+    fn export_tab_as_delimiter(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        from: Delimiter,
+        to: Delimiter,
+    ) {
         if index >= self.tabs.tabs.len() {
             return;
         }
         let doc = &self.tabs.tabs[index];
         let suggested = suggested_export_file_name(doc.path.as_deref(), to);
-        let mut dialog = FileDialog::new()
-            .set_file_name(&suggested)
-            .add_filter(to.format_name(), &[to.extension()])
-            .add_filter("すべてのファイル", &["*"]);
-        if let Some(parent) = doc.path.as_deref().and_then(|p| p.parent()) {
-            if !parent.as_os_str().is_empty() {
-                dialog = dialog.set_directory(parent);
-            }
-        }
+        let parent_dir = doc
+            .path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from);
+        let format_name = to.format_name();
+        let extension = to.extension();
 
-        if let Some(path) = dialog.save_file() {
-            let doc = &self.tabs.tabs[index];
-            let encoding = doc.encoding;
-            let converted = doc.export_converted_text(from, to);
-            let (bytes, had_unmappable) = encode_text(&converted, encoding);
-            match fs::write(&path, bytes) {
-                Ok(()) => {
-                    if had_unmappable {
-                        self.set_status(format!(
-                            "{} に変換して保存しました（警告: {} で表現できない文字が置換されました）: {}",
-                            to.format_name(),
-                            encoding.label(),
-                            path.display()
-                        ));
-                    } else {
-                        self.set_status(format!(
-                            "{} に変換して保存しました ({}): {}",
-                            to.format_name(),
-                            encoding.label(),
-                            path.display()
-                        ));
-                    }
+        self.spawn_file_dialog(
+            ctx,
+            PendingDialogKind::ExportDelimiter {
+                tab_index: index,
+                from,
+                to,
+            },
+            move || {
+                let mut dialog = FileDialog::new()
+                    .set_file_name(&suggested)
+                    .add_filter(format_name, &[extension])
+                    .add_filter("すべてのファイル", &["*"]);
+                if let Some(dir) = parent_dir {
+                    dialog = dialog.set_directory(dir);
                 }
-                Err(err) => {
-                    self.set_status(format!("変換保存エラー: {}", err));
-                }
-            }
-        }
+                dialog.save_file()
+            },
+        );
     }
 
     fn request_close_tab(&mut self, index: usize) {
@@ -306,22 +430,22 @@ impl EditorApp {
                 self.tabs.new_tab();
                 self.refresh_search_if_open();
             }
-            MenuAction::OpenFile => self.open_file_dialog(),
+            MenuAction::OpenFile => self.open_file_dialog(ctx),
             MenuAction::Save => {
                 let idx = self.tabs.active;
-                self.save_tab(idx);
+                self.save_tab(ctx, idx, false);
             }
             MenuAction::SaveAs => {
                 let idx = self.tabs.active;
-                self.save_tab_as(idx);
+                self.save_tab_as(ctx, idx, false);
             }
             MenuAction::ExportCsvToTsv => {
                 let idx = self.tabs.active;
-                self.export_tab_as_delimiter(idx, Delimiter::Comma, Delimiter::Tab);
+                self.export_tab_as_delimiter(ctx, idx, Delimiter::Comma, Delimiter::Tab);
             }
             MenuAction::ExportTsvToCsv => {
                 let idx = self.tabs.active;
-                self.export_tab_as_delimiter(idx, Delimiter::Tab, Delimiter::Comma);
+                self.export_tab_as_delimiter(ctx, idx, Delimiter::Tab, Delimiter::Comma);
             }
             MenuAction::SetEncoding(encoding) => {
                 self.set_active_encoding(encoding);
@@ -435,7 +559,7 @@ impl EditorApp {
             if let Some(choice) = show_close_confirm_dialog(ctx, &doc_name) {
                 match choice {
                     CloseDialogAction::SaveAndClose => {
-                        if self.save_tab(idx) {
+                        if self.save_tab(ctx, idx, true) {
                             self.tabs.close_tab(idx);
                             self.pending_close_tab = None;
                             self.continue_pending_quit(ctx);
@@ -482,6 +606,7 @@ impl eframe::App for EditorApp {
             input.events = normalize_ime_events(events, &mut self.ime_composing);
         });
 
+        self.poll_file_dialog(ctx);
         self.handle_dropped_files(ctx);
         self.handle_close_confirmation(ctx);
 
@@ -666,7 +791,7 @@ impl eframe::App for EditorApp {
         }
         if let Some((from, to)) = pending_export {
             let idx = self.tabs.active;
-            self.export_tab_as_delimiter(idx, from, to);
+            self.export_tab_as_delimiter(ctx, idx, from, to);
         }
 
         self.update_window_title(ctx);
